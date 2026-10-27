@@ -1981,7 +1981,7 @@ namespace lua_uobject
                 map.entry_stride = ml_entry_stride;
                 map.key_offset = 0;
                 map.value_offset = ml_value_offset;
-                logger::log_info("TMAP", "Using engine MapLayout: stride=%d key_off=0 val_off=%d (key_sz=%d val_sz=%d)",
+                logger::log_debug("TMAP", "Using engine MapLayout: stride=%d key_off=0 val_off=%d (key_sz=%d val_sz=%d)",
                                  ml_entry_stride, ml_value_offset, map.key_size, map.value_size);
             }
             else

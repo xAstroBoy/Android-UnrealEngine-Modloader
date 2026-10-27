@@ -1213,7 +1213,7 @@ namespace lua_tarray
             int32_t first_free   = *reinterpret_cast<const int32_t*>(sparse_base + 48);
             int32_t num_free_idx = *reinterpret_cast<const int32_t*>(sparse_base + 52);
 
-            logger::log_info("TMAP", "ForEach: data=%p array_num=%d first_free=%d num_free=%d stride=%d key_off=%d val_off=%d key_sz=%d val_sz=%d",
+            logger::log_debug("TMAP", "ForEach: data=%p array_num=%d first_free=%d num_free=%d stride=%d key_off=%d val_off=%d key_sz=%d val_sz=%d",
                              data, array_num, first_free, num_free_idx,
                              self.entry_stride, self.key_offset, self.value_offset,
                              self.key_size, self.value_size);
@@ -1806,6 +1806,9 @@ namespace lua_tarray
             int32_t array_max    = *reinterpret_cast<int32_t*>(sparse_base + 12);
             int32_t first_free   = *reinterpret_cast<int32_t*>(sparse_base + 48);
             int32_t num_free_idx = *reinterpret_cast<int32_t*>(sparse_base + 52);
+            logger::log_info("TMAP", "Add begin: map=%p data=%p num=%d max=%d free=%d/%d stride=%d key=%d value=%d",
+                             self.map_ptr, data, array_num, array_max, first_free, num_free_idx,
+                             self.entry_stride, self.key_size, self.value_size);
             if (num_free_idx < 0) num_free_idx = 0;
 
             int32_t slot = -1;
@@ -1896,11 +1899,13 @@ namespace lua_tarray
 
             // Zero the slot and write key + value
             uint8_t* entry = reinterpret_cast<uint8_t*>(data) + slot * self.entry_stride;
+            logger::log_info("TMAP", "Add write: entry=%p slot=%d", entry, slot);
             std::memset(entry, 0, self.entry_stride);
             write_element(entry + self.key_offset, self.key_prop, key_lua);
             write_element(entry + self.value_offset, self.value_prop, value_lua);
 
             // Rebuild hash table so UE engine can find the new entry
+            logger::log_info("TMAP", "Add rehash: map=%p slot=%d", sparse_base, slot);
             rehash_map(sparse_base, self.entry_stride, self.key_offset, self.key_size);
 
             logger::log_info("TMAP", "Add: key+value written at slot %d (hash rebuilt)", slot);

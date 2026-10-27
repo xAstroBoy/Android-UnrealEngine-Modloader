@@ -1584,14 +1584,14 @@ end
 -- gate can stay pending for the whole session, leaving the ads untouched.
 pcall(function()
     NotifyOnNewObject("BP_XArcadePromo_C", function(actor)
-        ExecuteWithDelay(1000, function()
-            if _G._RAND_GEN == MY_GEN then pcall(destroy_xarcade_actor, actor) end
+        ExecuteWithDelay(15000, function()
+            if _G._RAND_GEN == MY_GEN and hub_active() then pcall(destroy_xarcade_actor, actor) end
         end)
     end)
 end)
-for _, delay in ipairs({30000, 60000}) do
+for _, delay in ipairs({60000, 90000}) do
     ExecuteWithDelay(delay, function()
-        if _G._RAND_GEN == MY_GEN then pcall(destroy_xarcade_actors) end
+        if _G._RAND_GEN == MY_GEN and hub_active() then pcall(destroy_xarcade_actors) end
     end)
 end
 
