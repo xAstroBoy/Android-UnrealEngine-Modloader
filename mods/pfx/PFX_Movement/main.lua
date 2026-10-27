@@ -12,7 +12,7 @@
 --                         (0 => vignette never closes).  The pawn renders it via
 --                         CurrentTunnelWidth (double @3312); with intensity 0 it stays wide.
 --
--- The settings buffer / pawn are re-resolved every tick because the pawn respawns
+-- The settings buffer / pawn are re-resolved periodically because the pawn respawns
 -- per table and the options menu can rewrite the settings buffer. All writes are to
 -- the game's OWN value fields (no code patching) => zero glitch risk.
 -- ============================================================================
@@ -40,7 +40,7 @@ local function unharden()
   else pcall(function() CallNativeBySymbol("prctl", "iuuuuu", 4, 1, 0, 0, 0) end) end
 end
 
--- CACHED singleton resolution. This LoopAsync runs every 500ms; a bare FindFirstOf
+-- CACHED singleton resolution. This LoopAsync runs every 3000ms; a bare FindFirstOf
 -- per tick walks the whole 43k+ GUObjectArray (name compare per object) in the
 -- modloader — 4 full scans/sec forever = a steady game-thread reflection tax and a
 -- real chunk of the hub lag. The pawn + settings manager are long-lived singletons,
@@ -48,8 +48,10 @@ end
 -- IsValid() check). The cache self-heals across a table load: the recreated pawn
 -- fails IsValid() and we re-resolve once.
 local _sm_cache = nil
+local _move_diag = {sm_miss=0, pawn_miss=0, ticks=0, pawn_ms=0, settings_ms=0}
 local function settings_mgr()
   if _sm_cache and _sm_cache.IsValid and _sm_cache:IsValid() then return _sm_cache end
+  _move_diag.sm_miss = _move_diag.sm_miss + 1
   local o = FindFirstOf("PFXPlayerSettingsManager")
   _sm_cache = (o and o.IsValid and o:IsValid()) and o or nil
   return _sm_cache
@@ -65,8 +67,20 @@ local function settings_buf()
 end
 
 local _pawn_cache = nil
+local _next_pawn_lookup = 0
+pcall(function()
+  NotifyOnNewObject("BP_VR_Pawn_C", function(o)
+    if o and o.IsValid and o:IsValid() then _pawn_cache = o end
+  end)
+end)
 local function pawn()
   if _pawn_cache and _pawn_cache.IsValid and _pawn_cache:IsValid() then return _pawn_cache end
+  local now = os.clock()
+  if now < _next_pawn_lookup then return nil end
+  -- The spawn hook above restores the cache immediately on a level change.
+  -- A fallback full object scan is needed only rarely when the hook was late.
+  _next_pawn_lookup = now + 300
+  _move_diag.pawn_miss = _move_diag.pawn_miss + 1
   local p = FindFirstOf("BP_VR_Pawn_C")
   _pawn_cache = (p and p.IsValid and p:IsValid()) and p or nil
   return _pawn_cache
@@ -76,11 +90,14 @@ end
 local function apply()
   if not CFG.ENABLED then return end
   pcall(function()
+    local p0 = os.clock()
     local p = pawn()
     if p then
       local cur = p:Get("SmoothMoveSpeed")
       if cur and math.abs(cur - CFG.SPEED) > 0.01 then p:Set("SmoothMoveSpeed", CFG.SPEED) end
     end
+    _move_diag.pawn_ms = _move_diag.pawn_ms + (os.clock()-p0)*1000
+    local s0 = os.clock()
     local A = settings_buf()
     if A ~= 0 then
       if math.abs((MemReadFloat(A + OFF_ROT) or 0) - CFG.ROT) > 0.01 then
@@ -90,14 +107,24 @@ local function apply()
         MemWriteFloat(A + OFF_TUNNEL, 0.0)
       end
     end
+    _move_diag.settings_ms = _move_diag.settings_ms + (os.clock()-s0)*1000
+    _move_diag.ticks = _move_diag.ticks + 1
+    if _move_diag.ticks >= 30 then
+      Log(TAG .. string.format(": perf 30 ticks pawn=%.1fms settings=%.1fms misses=%d/%d",
+        _move_diag.pawn_ms, _move_diag.settings_ms, _move_diag.pawn_miss, _move_diag.sm_miss))
+      _move_diag.ticks, _move_diag.pawn_ms, _move_diag.settings_ms = 0, 0, 0
+      _move_diag.pawn_miss, _move_diag.sm_miss = 0, 0
+    end
   end)
 end
 
 unharden()
 apply()
-LoopAsync(500, function()
+LoopAsync(3000, function()
   if _G._MOVE_GEN ~= MY_GEN then return true end   -- superseded by a reload
-  unharden(); apply()
+  -- PFX_0_Core already keeps the process dumpable every 1.5s. Repeating
+  -- CallNativeBySymbol here added a costly native lookup on every tick.
+  apply()
   return false
 end)
 

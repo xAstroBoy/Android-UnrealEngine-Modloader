@@ -177,12 +177,17 @@ namespace auto_offsets
                 continue;
 
             uintptr_t class_ptr = *reinterpret_cast<uintptr_t *>(obj_ptr + 0x10) & PTR_TAG_MASK;
-            uintptr_t outer_ptr = *reinterpret_cast<uintptr_t *>(obj_ptr + 0x20) & PTR_TAG_MASK;
             if (!safe_call::probe_read(reinterpret_cast<void *>(class_ptr), 0x28))
                 continue;
 
-            // Outer may be null for packages/singletons, but if present it should also be readable.
-            if (outer_ptr != 0 && !safe_call::probe_read(reinterpret_cast<void *>(outer_ptr), 0x28))
+            // UObject layout varies across UE versions/forks: UE4 commonly has Outer
+            // at +0x20, while this UE5 Meta fork has two FName words there and
+            // Outer at +0x28. Accept either independently validated layout.
+            uintptr_t outer20 = *reinterpret_cast<uintptr_t *>(obj_ptr + 0x20) & PTR_TAG_MASK;
+            uintptr_t outer28 = *reinterpret_cast<uintptr_t *>(obj_ptr + 0x28) & PTR_TAG_MASK;
+            bool outer20_valid = outer20 == 0 || safe_call::probe_read(reinterpret_cast<void *>(outer20), 0x28);
+            bool outer28_valid = outer28 == 0 || safe_call::probe_read(reinterpret_cast<void *>(outer28), 0x28);
+            if (!outer20_valid && !outer28_valid)
                 continue;
 
             valid++;
@@ -223,7 +228,8 @@ namespace auto_offsets
                 uintptr_t chunk0 = *reinterpret_cast<uintptr_t *>(objects) & PTR_TAG_MASK;
                 if (safe_call::probe_read(reinterpret_cast<void *>(chunk0), 0x80))
                 {
-                    int v = count_valid_uobject_slots(chunk0, 0x18, 64);
+                    int v = std::max(count_valid_uobject_slots(chunk0, 0x14, 64),
+                                     count_valid_uobject_slots(chunk0, 0x18, 64));
                     if (v >= 8)
                         best_score = std::max(best_score, 1000 + v);
                 }
@@ -1057,6 +1063,9 @@ namespace auto_offsets
         uintptr_t best = 0;
         int best_blocks = 0;
         size_t scored = 0;
+        size_t pointer_runs = 0;
+        size_t null_tails = 0;
+        size_t entry_mismatches = 0;
 
         for (uintptr_t page = ds & ~0xFFFULL; page < de; page += 0x1000)
         {
@@ -1090,6 +1099,7 @@ namespace auto_offsets
                 }
                 if (!ok)
                     continue;
+                pointer_runs++;
                 for (uint32_t k = cur_block + 1; k <= cur_block + 32; k++)
                 {
                     if (*reinterpret_cast<uintptr_t *>(a + 0x10 + 8ULL * k) != 0)
@@ -1100,14 +1110,31 @@ namespace auto_offsets
                 }
                 if (!ok)
                     continue;
+                null_tails++;
 
-                // Blocks[0] must start with the "None" FNameEntry (header + "None").
+                // Blocks[0] starts with NAME_None. Classic entries have a
+                // 2-byte header; some UE5 forks prefix a 4-byte comparison
+                // index, followed by a 2-byte header and "None" at +6.
                 uintptr_t blk0 = b0 & PTR_TAG_MASK;
-                if (!safe_call::probe_read(reinterpret_cast<void *>(blk0), 8))
+                if (!safe_call::probe_read(reinterpret_cast<void *>(blk0), 10))
                     continue;
-                const char *s = reinterpret_cast<const char *>(blk0 + 2);
-                if (!(s[0] == 'N' && s[1] == 'o' && s[2] == 'n' && s[3] == 'e'))
+                const char *s = reinterpret_cast<const char *>(blk0);
+                bool classic = memcmp(s + 2, "None", 4) == 0;
+                bool prefixed = *reinterpret_cast<const uint32_t *>(blk0) == 0 &&
+                                memcmp(s + 6, "None", 4) == 0;
+                if (!classic && !prefixed)
+                {
+                    if (entry_mismatches++ < 5)
+                    {
+                        char detail[192];
+                        snprintf(detail, sizeof(detail),
+                                 "GNames(structural): candidate 0x%lX blocks=%u block0=0x%lX first8=%016lX",
+                                 (unsigned long)a, cur_block + 1, (unsigned long)blk0,
+                                 (unsigned long)*reinterpret_cast<uint64_t *>(blk0));
+                        log.push_back(detail);
+                    }
                     continue;
+                }
 
                 int blocks = static_cast<int>(cur_block) + 1;
                 if (blocks > best_blocks)
@@ -1120,8 +1147,9 @@ namespace auto_offsets
 
         char msg[192];
         snprintf(msg, sizeof(msg),
-                 "GNames(structural): swept 0x%lX-0x%lX, %zu probed, best 0x%lX blocks=%d",
-                 (unsigned long)ds, (unsigned long)de, scored, (unsigned long)best, best_blocks);
+                 "GNames(structural): swept 0x%lX-0x%lX, %zu probed, runs=%zu tails=%zu entry_fail=%zu best 0x%lX blocks=%d",
+                 (unsigned long)ds, (unsigned long)de, scored, pointer_runs, null_tails,
+                 entry_mismatches, (unsigned long)best, best_blocks);
         log.push_back(msg);
         return best;
     }
@@ -1360,17 +1388,22 @@ namespace auto_offsets
                 uintptr_t chunk0 = *reinterpret_cast<uintptr_t *>(objects) & PTR_TAG_MASK;
                 if (chunk0 && safe_call::probe_read(reinterpret_cast<void *>(chunk0), 0x18 * 8))
                 {
-                    for (int i = 0; i < 8 && !vtable; i++)
+                    for (uint32_t stride : {0x14u, 0x18u})
                     {
-                        uintptr_t obj = *reinterpret_cast<uintptr_t *>(chunk0 + (uintptr_t)i * 0x18) & PTR_TAG_MASK;
-                        if (!obj || !safe_call::probe_read(reinterpret_cast<void *>(obj), 8))
-                            continue;
-                        uintptr_t vt = *reinterpret_cast<uintptr_t *>(obj) & PTR_TAG_MASK;
-                        if (!safe_call::probe_read(reinterpret_cast<void *>(vt), 8))
-                            continue;
-                        uintptr_t f0 = *reinterpret_cast<uintptr_t *>(vt) & PTR_TAG_MASK;
-                        if (ts && f0 >= ts && f0 < te)
-                            vtable = vt;
+                        for (int i = 0; i < 8 && !vtable; i++)
+                        {
+                            uintptr_t obj = *reinterpret_cast<uintptr_t *>(chunk0 + (uintptr_t)i * stride) & PTR_TAG_MASK;
+                            if (!obj || !safe_call::probe_read(reinterpret_cast<void *>(obj), 8))
+                                continue;
+                            uintptr_t vt = *reinterpret_cast<uintptr_t *>(obj) & PTR_TAG_MASK;
+                            if (!safe_call::probe_read(reinterpret_cast<void *>(vt), 8))
+                                continue;
+                            uintptr_t f0 = *reinterpret_cast<uintptr_t *>(vt) & PTR_TAG_MASK;
+                            if (ts && f0 >= ts && f0 < te)
+                                vtable = vt;
+                        }
+                        if (vtable)
+                            break;
                     }
                 }
             }

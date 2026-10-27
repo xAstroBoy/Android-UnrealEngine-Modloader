@@ -299,7 +299,7 @@ namespace reflection
             return "";
 
         // Read header
-        uint16_t header = *reinterpret_cast<const uint16_t *>(entry_addr);
+        uint16_t header = *reinterpret_cast<const uint16_t *>(entry_addr + ue::FNAMENTRY_HEADER_OFFSET);
         bool is_wide = (header & 1) != 0;
         int length = (header >> ue::FNAMENTRY_LEN_SHIFT);
 
@@ -395,7 +395,7 @@ namespace reflection
                     break;
 
                 // Read header
-                uint16_t header = *reinterpret_cast<const uint16_t *>(entry_addr);
+                uint16_t header = *reinterpret_cast<const uint16_t *>(entry_addr + ue::FNAMENTRY_HEADER_OFFSET);
                 bool is_wide = (header & 1) != 0;
                 int length = (header >> ue::FNAMENTRY_LEN_SHIFT);
 
@@ -800,6 +800,73 @@ namespace reflection
                                  (unsigned long)current, (unsigned long)field);
                 break;
             }
+            // Select the scalar FProperty layout from live fields, independently
+            // of the game name or the FName encoding. UE builds may change the
+            // padding between ArrayDim and ElementSize without moving flags.
+            static bool scalar_layout_locked = false;
+            if (!scalar_layout_locked && field)
+            {
+                struct Layout { uint32_t dim, size, flags, offset; };
+                const Layout candidates[] = {
+                    {0x2C, 0x30, 0x38, 0x44}, // stock UE5
+                    {0x30, 0x34, 0x38, 0x44}, // padded FField header
+                    {0x34, 0x38, 0x40, 0x4C}, // stock UE4
+                    {0x38, 0x3C, 0x40, 0x4C}, // padded UE4 header
+                };
+                auto expected_size = [](PropType type) -> int {
+                    switch (type)
+                    {
+                    case PropType::BoolProperty: case PropType::ByteProperty: case PropType::Int8Property: return 1;
+                    case PropType::Int16Property: case PropType::UInt16Property: return 2;
+                    case PropType::IntProperty: case PropType::UInt32Property: case PropType::FloatProperty: return 4;
+                    case PropType::Int64Property: case PropType::UInt64Property: case PropType::DoubleProperty:
+                    case PropType::ObjectProperty: case PropType::ClassProperty: return 8;
+                    case PropType::ArrayProperty: case PropType::StrProperty: return 16;
+                    default: return 0;
+                    }
+                };
+                int best = -1, best_score = -1000, runner_up = -1000;
+                int32_t struct_size = ue::ustruct_get_properties_size(current);
+                for (int c = 0; c < 4; ++c)
+                {
+                    int score = 0, samples = 0;
+                    for (ue::FField *f = field; f && samples < 8 && is_readable_ptr(f); f = ue::ffield_get_next(f))
+                    {
+                        PropType type = classify_property(f);
+                        if (type == PropType::Unknown) continue;
+                        ++samples;
+                        auto *p = reinterpret_cast<ue::FProperty *>(f);
+                        int32_t dim = ue::read_field<int32_t>(p, candidates[c].dim);
+                        int32_t size = ue::read_field<int32_t>(p, candidates[c].size);
+                        int32_t offset = ue::read_field<int32_t>(p, candidates[c].offset);
+                        if (dim == 1) score += 5;
+                        else if (dim > 1 && dim <= 32) score += 1;
+                        else { score -= 12; continue; }
+                        if (size <= 0 || size > 65536) { score -= 12; continue; }
+                        score += 2;
+                        int expect = expected_size(type);
+                        if (expect) score += size == expect ? 5 : -4;
+                        if (offset >= 0 && struct_size > 0 && offset < struct_size &&
+                            static_cast<int64_t>(offset) + size * dim <= struct_size + 64)
+                            score += 3;
+                        else score -= 4;
+                    }
+                    if (samples < 2) continue;
+                    if (score > best_score) { runner_up = best_score; best_score = score; best = c; }
+                    else if (score > runner_up) runner_up = score;
+                }
+                if (best >= 0 && best_score >= 12 && best_score - runner_up >= 4)
+                {
+                    const auto &l = candidates[best];
+                    ue::fprop::ARRAY_DIM_OFF() = l.dim;
+                    ue::fprop::ELEMENT_SIZE_OFF() = l.size;
+                    ue::fprop::PROPERTY_FLAGS_OFF() = l.flags;
+                    ue::fprop::OFFSET_INTERNAL_OFF() = l.offset;
+                    scalar_layout_locked = true;
+                    logger::log_info("REFLECT", "FProperty scalar layout auto-selected dim=0x%X size=0x%X flags=0x%X offset=0x%X score=%d margin=%d",
+                                     l.dim, l.size, l.flags, l.offset, best_score, best_score-runner_up);
+                }
+            }
             while (field && is_readable_ptr(field))
             {
                 PropType pt = classify_property(field);
@@ -814,6 +881,30 @@ namespace reflection
                     pi.offset = ue::fprop_get_offset(pi.raw);
                     pi.element_size = ue::fprop_get_element_size(pi.raw);
                     pi.flags = ue::fprop_get_flags(pi.raw);
+                    if (pi.name == "m_profile" || pi.name == "MasteryProgress" || pi.name == "m_Tables" || pi.name == "TrophySlots")
+                    {
+                        const auto *b = reinterpret_cast<const uint8_t *>(field);
+                        logger::log_info("FPROPDIAG", "%s field=%p arr/elem/off=%u/%u/%u values=%d/%d/%d words="
+                                         "%08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X %08X",
+                                         pi.name.c_str(), field,
+                                         ue::fprop::ARRAY_DIM_OFF(), ue::fprop::ELEMENT_SIZE_OFF(), ue::fprop::OFFSET_INTERNAL_OFF(),
+                                         pi.array_dim, pi.element_size, pi.offset,
+                                         *reinterpret_cast<const uint32_t *>(b+0x28), *reinterpret_cast<const uint32_t *>(b+0x2C),
+                                         *reinterpret_cast<const uint32_t *>(b+0x30), *reinterpret_cast<const uint32_t *>(b+0x34),
+                                         *reinterpret_cast<const uint32_t *>(b+0x38), *reinterpret_cast<const uint32_t *>(b+0x3C),
+                                         *reinterpret_cast<const uint32_t *>(b+0x40), *reinterpret_cast<const uint32_t *>(b+0x44),
+                                         *reinterpret_cast<const uint32_t *>(b+0x48), *reinterpret_cast<const uint32_t *>(b+0x4C),
+                                         *reinterpret_cast<const uint32_t *>(b+0x50), *reinterpret_cast<const uint32_t *>(b+0x54));
+                        if (pi.name == "TrophySlots")
+                            logger::log_info("FPROPDIAG", "TrophySlots ext %p: %016llX %016llX %016llX %016llX %016llX %016llX",
+                                field,
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x60),
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x68),
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x70),
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x78),
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x80),
+                                (unsigned long long)*reinterpret_cast<const uint64_t *>(b+0x88));
+                    }
 
                     // Bool specifics
                     if (pt == PropType::BoolProperty)
@@ -1130,18 +1221,49 @@ namespace reflection
             const int32_t cand_offsets[] = {
                 static_cast<int32_t>(ue::GNNAMES_TO_FNAMEPOOL), 0x0, 0x30, 0x10, 0x8};
             bool name_ok = false;
+            static bool s_case_layout_applied = false;
             for (int32_t off : cand_offsets)
             {
                 s_fname_pool = gnames_addr + off;
-                std::string test = fname_to_string(0);
-                if (test == "None" || test == "none")
+                // Probe both entry encodings against NAME_None before walking
+                // any game names. Keep the selected format for every later read.
+                for (int format = 0; format < 2 && !name_ok; ++format)
                 {
-                    logger::log_info("REFLECT",
-                                     "FNamePool at 0x%lX (GNames + 0x%X) — FName[0]=\"None\" OK",
-                                     (unsigned long)s_fname_pool, off);
-                    name_ok = true;
-                    break;
+                    ue::FNAMENTRY_HEADER_OFFSET = format ? 4 : 0;
+                    ue::FNAMENTRY_HEADER_SIZE = format ? 6 : 2;
+                    ue::FNAMENTRY_LEN_SHIFT = format ? 1 : 6;
+                    ue::FNAME_STRIDE = format ? 4 : 2;
+                    std::string test = fname_to_string(0);
+                    if (test == "None" || test == "none")
+                    {
+                        if (format && !s_case_layout_applied)
+                        {
+                            // WITH_CASE_PRESERVING_NAME adds a display index to
+                            // UObject::NamePrivate. Alignment grows UObject by
+                            // 8 bytes, shifting all derived UField/UStruct data.
+                            ue::uobj::OUTER_PRIVATE = 0x28;
+                            ue::ufield::NEXT = 0x30;
+                            ue::ustruct::SUPER_STRUCT_OFF() += 8;
+                            ue::ustruct::CHILDREN_OFF() += 8;
+                            ue::ustruct::CHILD_PROPERTIES_OFF() += 8;
+                            ue::ustruct::PROPERTIES_SIZE_OFF() += 8;
+                            ue::ustruct::SCRIPT_OFF() += 8;
+                            ue::ustruct::DESTRUCTOR_LINK_OFF() += 8;
+                            ue::ufunc::FUNCTION_FLAGS_OFF() += 8;
+                            ue::ufunc::NUM_PARMS_OFF() += 8;
+                            ue::ufunc::PARMS_SIZE_OFF() += 8;
+                            ue::ufunc::RETURN_VALUE_OFFSET_OFF() += 8;
+                            ue::ufunc::FUNC_PTR_OFF() += 8;
+                            s_case_layout_applied = true;
+                        }
+                        logger::log_info("REFLECT",
+                                         "FNamePool at 0x%lX (GNames + 0x%X), format=%s — FName[0]=\"None\" OK",
+                                         (unsigned long)s_fname_pool, off,
+                                         format ? "prefixed" : "classic");
+                        name_ok = true;
+                    }
                 }
+                if (name_ok) break;
             }
             if (!name_ok)
             {
@@ -1179,7 +1301,7 @@ namespace reflection
 
                     while (it < end && entry_count < max_test)
                     {
-                        uint16_t header = *reinterpret_cast<const uint16_t *>(it);
+                        uint16_t header = *reinterpret_cast<const uint16_t *>(it + ue::FNAMENTRY_HEADER_OFFSET);
                         int str_len = header >> ue::FNAMENTRY_LEN_SHIFT;
                         if (str_len <= 0)
                             break; // null terminator entry

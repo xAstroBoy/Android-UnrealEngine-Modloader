@@ -301,9 +301,9 @@ end
 -- Set the text label on a WBP_Button_Default_C / WBP_Button_Base_C
 function M.set_button_text(btn, text)
     if not is_live(btn) then return false end
-    pcall(function() btn:Call(BUTTON_FUNCS.set_title, text) end)
-    pcall(function() btn:Set("Button Title Text", text) end)
-    pcall(function() btn:Set("ButtonTitleText", text) end)
+    ExecuteInGameThreadWithDelay(100, function()
+        if is_live(btn) then pcall(function() btn:Call(BUTTON_FUNCS.set_title, text) end) end
+    end)
     return true
 end
 

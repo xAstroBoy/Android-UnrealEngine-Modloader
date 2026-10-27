@@ -66,8 +66,16 @@ local HEAP_LO, HEAP_HI = 0x6000000000, 0x8000000000
 local function heap(p) return p and p > HEAP_LO and p < HEAP_HI end
 local function resolve(name)
   local s = SIG[name]
-  if _G.PFXCore and _G.PFXCore.resolve then return _G.PFXCore.resolve(name, s[1], s[2]) end
-  return base() + s[2]
+  if not s then return 0 end
+  -- A stale RVA may land in the middle of an unrelated function after an
+  -- update. Only arm native captures when the signature resolves uniquely.
+  local addr = 0
+  pcall(function()
+    local m = AOBScan(s[1], "libUnreal.so", 2)
+    if m and #m == 1 then addr = m[1].abs end
+  end)
+  if addr == 0 then Log(TAG .. ": " .. name .. " signature unresolved; native call deferred") end
+  return addr
 end
 
 -- ── State ────────────────────────────────────────────────────────────────────
@@ -101,6 +109,7 @@ local function install()
   if ST.hooked == MY_GEN then return end
   if not alloc_bufs() then Log(TAG .. ": buffer alloc FAILED — disabled"); return end
   local function cap(addr, name, slot)
+    if not addr or addr == 0 then return false end
     local ok = false
     pcall(function()
       ok = RegisterNativeCapture(IntToPtr(addr), name, 0, IntToPtr(slot), HEAP_LO, HEAP_HI)
@@ -186,7 +195,7 @@ local function set_door(on)
   if ST.door_on then unharden() end
   if ST.door_on and not ST.door_loop then
     ST.door_loop = true
-    LoopAsync(1, function()
+    LoopAsync(8, function()
       if _G._OPM_GEN ~= MY_GEN or not ST.door_on then
         door_write(false)                    -- release (door "closed") on exit
         ST.door_loop = false
@@ -206,7 +215,7 @@ local function tap(name)
   unharden()
   set_door(true)                              -- ensure the door is held open
   local held = 0
-  LoopAsync(1, function()
+  LoopAsync(8, function()
     held = held + 1
     if not wpc_live() then return true end
     pcall(function()
@@ -384,7 +393,7 @@ local function tap_start()
   local st = detect_start(); if not st then return false, "start button not found in ROM" end
   unharden()
   local held = 0
-  LoopAsync(1, function()
+  LoopAsync(8, function()
     held = held + 1
     if not wpc_live() then return true end
     pcall(function()
@@ -404,7 +413,7 @@ local function bind_controls(on)
   if ST.bind_on then unharden(); ovr_setup(); detect_coindoor(); detect_start() end
   if ST.bind_on and not ST.bind_loop then
     ST.bind_loop = true
-    LoopAsync(1, function()
+    LoopAsync(8, function()
       if _G._OPM_GEN ~= MY_GEN or not ST.bind_on then
         if wpc_live() then pcall(function()
           MemWriteU8(ST.wpc + COIN_BYTE, MemReadU8(ST.wpc + COIN_BYTE) & 0x0F)  -- drop service bits
@@ -448,7 +457,8 @@ local function toggle_debug()
   if not m then return false, cls end
   unharden()
   local fn = (cls == "WPC") and "wpc_dbgtoggle" or "s11_dbgtoggle"
-  local ok = pcall(function() CallNative(IntToPtr(resolve(fn)), "vp", IntToPtr(m)) end)
+  local addr = resolve(fn); if addr == 0 then return false, fn .. " unavailable on this build" end
+  local ok = pcall(function() CallNative(IntToPtr(addr), "vp", IntToPtr(m)) end)
   return ok, cls .. " debug display toggled"
 end
 local function toggle_romdbg()
@@ -467,8 +477,9 @@ local function debug_text(txt)
   txt = tostring(txt or ""):sub(1, 127)
   unharden()
   if #txt == 0 then                                      -- clear: (machine) only
+    local addr = resolve("s11_dbgclear"); if addr == 0 then return false, "S11 debug clear unavailable" end
     local ok = pcall(function()
-      CallNative(IntToPtr(resolve("s11_dbgclear")), "vp", IntToPtr(m))
+      CallNative(IntToPtr(addr), "vp", IntToPtr(m))
     end)
     return ok, "overlay cleared"
   end
@@ -479,8 +490,9 @@ local function debug_text(txt)
   MemWriteU8(strr + #txt * 2, 0); MemWriteU8(strr + #txt * 2 + 1, 0)  -- u16 NUL
   local prm, prmr = ST.buf + 336, ST.bufr + 336          -- GLUcs2 {u16* @0, u32 len @8}
   MemWriteU64(prmr, strp); MemWriteU64(prmr + 8, #txt)
+  local addr = resolve("s11_dbgtext"); if addr == 0 then return false, "S11 debug text unavailable" end
   local ok = pcall(function()
-    CallNative(IntToPtr(resolve("s11_dbgtext")), "vpp", IntToPtr(m), IntToPtr(prm))
+    CallNative(IntToPtr(addr), "vpp", IntToPtr(m), IntToPtr(prm))
   end)
   return ok, "overlay: " .. txt
 end
@@ -492,8 +504,9 @@ local function play_sound(idx)
   unharden()
   local a, ar = argslot()
   MemWriteU64(ar, idx & 0xFFFF)
+  local addr = resolve("wpc_playsound"); if addr == 0 then return false, "WPC sound unavailable" end
   local ok = pcall(function()
-    CallNative(IntToPtr(resolve("wpc_playsound")), "vpp", IntToPtr(m), IntToPtr(a))
+    CallNative(IntToPtr(addr), "vpp", IntToPtr(m), IntToPtr(a))
   end)
   return ok, string.format("%s sound cmd 0x%X", cls, idx & 0xFFFF)
 end

@@ -384,7 +384,7 @@ local function extract_ip_from_tag(tagStr)
     return nil, nil
 end
 
-local function build_entry_pool()
+local function build_entry_pool(yield_every)
     entryPool = {}
     ballByIP = {}
     trailByIP = {}
@@ -401,10 +401,11 @@ local function build_entry_pool()
     local seenBall = {}
     local seenTrail = {}
     local seenFlipper = {}
+    local processed = 0
 
     for _, cls in ipairs(ENTRY_CLASSES) do
-        pcall(function()
-            local entries = FindAllOf(cls)
+            local entries = nil
+            pcall(function() entries = FindAllOf(cls) end)
             if entries then
                 for _, entry in ipairs(entries) do
                     if is_live(entry) and not is_blacklisted_entry(entry) then
@@ -412,16 +413,9 @@ local function build_entry_pool()
                             local catID = get_category_id(entry)
                             local key = entry_key(entry)
 
-                            -- Extract tag for IP classification
-                            local tagStr = ""
-                            pcall(function()
-                                local tag = entry:Call("GetEntryID")
-                                if tag then
-                                    local tn = nil
-                                    pcall(function() tn = tag.TagName end)
-                                    if tn then tagStr = tostring(tn) end
-                                end
-                            end)
+                            -- entry_key already queried GetEntryID. Reuse its tag
+                            -- instead of another ProcessEvent for every entry.
+                            local tagStr = key:match("^tag::(.+)$") or ""
                             local ip, hint = extract_ip_from_tag(tagStr)
 
                             if catID and not SKIP_CATEGORIES[catID] then
@@ -490,9 +484,10 @@ local function build_entry_pool()
                             end
                         end)
                     end
+                    processed = processed + 1
+                    if yield_every and processed % yield_every == 0 then coroutine.yield() end
                 end
             end
-        end)
     end
 
     poolReady = total > 0
@@ -535,6 +530,35 @@ local function build_entry_pool()
     table.sort(catSizes)
     Log(TAG .. ": PoolByCat: " .. table.concat(catSizes, ", "))
     return poolReady
+end
+
+local poolBuildBusy = false
+local poolBuildWaiters = {}
+local function build_entry_pool_async(on_done)
+    if on_done then poolBuildWaiters[#poolBuildWaiters + 1] = on_done end
+    if poolBuildBusy then return true end
+    poolBuildBusy = true
+    local co = coroutine.create(function() return build_entry_pool(2) end)
+    local function step()
+        if _G._RAND_GEN ~= MY_GEN then poolBuildBusy = false; return end
+        local ok, result = coroutine.resume(co)
+        if not ok then
+            poolBuildBusy = false
+            poolBuildWaiters = {}
+            Log(TAG .. ": pool build error: " .. tostring(result))
+            return
+        end
+        if coroutine.status(co) == "dead" then
+            poolBuildBusy = false
+            local waiters = poolBuildWaiters
+            poolBuildWaiters = {}
+            for _, waiter in ipairs(waiters) do pcall(waiter, result) end
+        else
+            ExecuteWithDelay(16, step)
+        end
+    end
+    ExecuteWithDelay(16, step)
+    return true
 end
 
 -- ============================================================================
@@ -994,7 +1018,12 @@ local function pick_same_ip(cID, ipkey, excludeKey)
 end
 
 local function scramble_all_slots(incremental)
-    if not poolReady then pcall(build_entry_pool) end
+    if not poolReady then
+        build_entry_pool_async(function(ok)
+            if ok and _G._RAND_GEN == MY_GEN then scramble_all_slots(incremental) end
+        end)
+        return 0
+    end
     if not poolReady then
         Log(TAG .. ": Scramble skipped — pool not ready")
         return 0
@@ -1414,7 +1443,12 @@ pcall(function()
 end)
 
 local function scramble_table_cosmetics()
-    if not poolReady then pcall(build_entry_pool) end   -- build on demand (e.g. manual/API call before auto-init)
+    if not poolReady then
+        build_entry_pool_async(function(ok)
+            if ok and _G._RAND_GEN == MY_GEN then scramble_table_cosmetics() end
+        end)
+        return 0
+    end
     if not poolReady then
         Log(TAG .. ": Table cosmetics skipped — pool not ready")
         return 0
@@ -1651,25 +1685,23 @@ LoopAsync(3000, function()
     initDone = true
     -- Entry counts have held steady for STABLE_POLLS (~12s) => streaming has finished,
     -- so it's now SAFE to reflect on the entries. Build the pool exactly ONCE here.
-    pcall(build_entry_pool)
-    Log(TAG .. string.format(": READY — fully loaded (slots=%d rawEntries=%d restores=%d | Ball=%d Trail=%d Flip=%d). Scrambling staggered...",
-        slotCount, poolTotal, hookCallCount, #ballPoolValid, #trailPoolValid, #flipperPoolAll))
+    build_entry_pool_async(function()
+        Log(TAG .. string.format(": READY — fully loaded (slots=%d rawEntries=%d restores=%d | Ball=%d Trail=%d Flip=%d). Scrambling staggered...",
+            slotCount, poolTotal, hookCallCount, #ballPoolValid, #trailPoolValid, #flipperPoolAll))
 
-    -- Work AFTER an extra settle margin, each stage on its own delayed tick so no two
-    -- heavy passes share a frame. Nothing here ran during the load storm, and each is
-    -- gated on hub_active() so nothing runs if a table was entered in the meantime.
-    ExecuteWithDelay(1500, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_all_slots) end end)
-    ExecuteWithDelay(5000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_table_cosmetics) end end)
-    ExecuteWithDelay(8000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(destroy_xarcade_actors) end end)
+        -- Begin only after the asynchronous pool is complete.
+        ExecuteWithDelay(1500, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_all_slots) end end)
+        ExecuteWithDelay(5000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_table_cosmetics) end end)
+        ExecuteWithDelay(8000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(destroy_xarcade_actors) end end)
 
-    -- Repeating XArcade destroy timer (catches late-streamed sublevel actors)
-    LoopAsync(6000, function()
-        if _G._RAND_GEN ~= MY_GEN then return true end
-        if not hub_active() then return true end
-        xarcadeCheckCount = xarcadeCheckCount + 1
-        if xarcadeCheckCount > MAX_XARCADE_CHECKS then return true end
-        pcall(destroy_xarcade_actors)
-        return false
+        LoopAsync(6000, function()
+            if _G._RAND_GEN ~= MY_GEN then return true end
+            if not hub_active() then return true end
+            xarcadeCheckCount = xarcadeCheckCount + 1
+            if xarcadeCheckCount > MAX_XARCADE_CHECKS then return true end
+            pcall(destroy_xarcade_actors)
+            return false
+        end)
     end)
 
     return true
@@ -1812,18 +1844,18 @@ LoopAsync(8000, function()
 
     idleStreak = 0; autoSkip = 0
     lastCab, lastSlots = nc, ns
-    pcall(build_entry_pool)
-    -- Randomize slots at stations that just streamed in (incremental: skips ones already
-    -- done, so posters/statues/walls/floors get randomized when you reach them — no bulk).
-    local newSwaps = 0
-    pcall(function() newSwaps = scramble_all_slots(true) end)
-    local filled, cleaned = 0, 0
-    pcall(function() filled, cleaned = maintenance_pass() end)
-    stats.empty_filled = stats.empty_filled + filled
-    local queued = 0
-    pcall(function() queued = scramble_table_cosmetics() end)
-    Log(TAG .. string.format(": auto-apply (cab=%d slots=%d) newSlots=%d filled=%d blacklist=%d cosmetics=%d",
-        nc, ns, newSwaps, filled, cleaned, queued))
+    build_entry_pool_async(function()
+        -- Randomize only after the rebuilt pool is complete.
+        local newSwaps = 0
+        pcall(function() newSwaps = scramble_all_slots(true) end)
+        local filled, cleaned = 0, 0
+        pcall(function() filled, cleaned = maintenance_pass() end)
+        stats.empty_filled = stats.empty_filled + filled
+        local queued = 0
+        pcall(function() queued = scramble_table_cosmetics() end)
+        Log(TAG .. string.format(": auto-apply (cab=%d slots=%d) newSlots=%d filled=%d blacklist=%d cosmetics=%d",
+            nc, ns, newSwaps, filled, cleaned, queued))
+    end)
     return false
 end)
 
@@ -1833,10 +1865,16 @@ end)
 pcall(function()
     RegisterCommand("randomize", function()
         V("randomize command fired")
-        if not poolReady then pcall(build_entry_pool) end
-        pcall(scramble_all_slots)
-        pcall(scramble_table_cosmetics)
-        pcall(apply_pending_flipper_overrides)
+        local function apply_randomization()
+            pcall(scramble_all_slots)
+            pcall(scramble_table_cosmetics)
+            pcall(apply_pending_flipper_overrides)
+        end
+        if not poolReady then
+            build_entry_pool_async(apply_randomization)
+            return TAG .. ": pool build and randomization scheduled"
+        end
+        apply_randomization()
         return TAG .. " v35: sweep #" .. stats.sweeps
             .. " ok=" .. stats.sweep_ok
             .. " empty=" .. stats.empty_filled
@@ -1880,8 +1918,8 @@ end)
 
 pcall(function()
     RegisterCommand("randomize_rebuild", function()
-        pcall(build_entry_pool)
-        return TAG .. ": Pool rebuilt — " .. stats.pool_size .. " entries"
+        build_entry_pool_async()
+        return TAG .. ": Pool rebuild scheduled — " .. stats.pool_size .. " current entries"
             .. " ballValid=" .. #ballPoolValid
             .. " trailValid=" .. #trailPoolValid
             .. " flipper=" .. #flipperPoolAll
@@ -1910,7 +1948,12 @@ Log(TAG .. ": v46 loaded — hook=" .. tostring(hookRegistered)
 -- GLOBAL EXPORTS — callable by other mods (e.g. PFX_ModMenu)
 -- ============================================================================
 local function scramble_by_catid(catID)
-    if not poolReady then pcall(build_entry_pool) end
+    if not poolReady then
+        build_entry_pool_async(function(ok)
+            if ok and _G._RAND_GEN == MY_GEN then scramble_by_catid(catID) end
+        end)
+        return 0
+    end
     if not poolReady then return 0 end
     local _, liveSlots = count_registered_slots()
     if not liveSlots or #liveSlots == 0 then return 0 end

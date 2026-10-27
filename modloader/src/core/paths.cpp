@@ -80,14 +80,11 @@ namespace paths
         if (s_data_dir.empty())
             return;
 
-        // NO scoped fallback. The user forbids /sdcard/Android/data/<pkg>/files/
-        // modloader and deleted it. If the public path is not writable we keep it
-        // anyway (reads work; files are managed over root SFTP) and only shout.
+        // A real app-owned directory needs no FUSE grant, bind mount or symlink.
         if (!verify_writable(s_data_dir))
         {
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                "paths: %s not verified writable — keeping it (no scoped fallback; "
-                                "grant the game LEGACY_STORAGE via root if writes must work)",
+                                "paths: %s not writable — modloader data cannot be persisted",
                                 s_data_dir.c_str());
         }
         else
@@ -180,13 +177,13 @@ namespace paths
             return "";
         }
 
-        // Prefer getExternalFilesDir(null) — ADB-accessible without root
-        jmethodID get_ext = env->GetMethodID(ctx_class,
-                                             "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+        // Internal files dir is app-owned and reliable on Quest's scoped FUSE.
+        jmethodID get_int = env->GetMethodID(ctx_class,
+                                             "getFilesDir", "()Ljava/io/File;");
         jobject dir = nullptr;
-        if (get_ext)
+        if (get_int)
         {
-            dir = env->CallObjectMethod(app, get_ext, nullptr);
+            dir = env->CallObjectMethod(app, get_int);
             if (env->ExceptionCheck())
             {
                 env->ExceptionClear();
@@ -194,14 +191,14 @@ namespace paths
             }
         }
 
-        // Fall back to getFilesDir() if external storage not available
+        // Fall back to the app's external files dir if internal is unavailable.
         if (!dir)
         {
-            jmethodID get_int = env->GetMethodID(ctx_class,
-                                                 "getFilesDir", "()Ljava/io/File;");
-            if (get_int)
+            jmethodID get_ext = env->GetMethodID(ctx_class,
+                                                 "getExternalFilesDir", "(Ljava/lang/String;)Ljava/io/File;");
+            if (get_ext)
             {
-                dir = env->CallObjectMethod(app, get_int);
+                dir = env->CallObjectMethod(app, get_ext, nullptr);
                 if (env->ExceptionCheck())
                 {
                     env->ExceptionClear();
@@ -238,30 +235,11 @@ namespace paths
         if (attached)
             vm->DetachCurrentThread();
 
-        // ★ THE UNSCOPED PUBLIC PATH IS THE ONLY PATH. The user manages mods at
-        // /sdcard/UnrealModloader/<pkg>/ over SFTP/MTP and does NOT want the
-        // scoped /sdcard/Android/data/<pkg>/files/modloader folder to exist. With
-        // root granting the app LEGACY_STORAGE (and the folder owned by the game
-        // uid, 0777), reads always work and writes work under legacy access. We
-        // return it UNCONDITIONALLY — no scoped fallback that would resurrect the
-        // folder the user deleted. If a write ever fails it is logged loudly, but
-        // we never silently divert to scoped again.
-        std::string pkg = read_package_name();
-        ensure_dir("/sdcard/UnrealModloader");
-        std::string preferred = "/sdcard/UnrealModloader/" + pkg;
-        ensure_dir(preferred);
-        if (verify_writable(preferred))
-        {
-            __android_log_print(ANDROID_LOG_INFO, LOG_TAG,
-                                "paths: using preferred UNSCOPED path: %s", preferred.c_str());
+        if (!result.empty()) {
+            result += "/modloader";
+            ensure_dir(result);
         }
-        else
-        {
-            __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                "paths: %s not verified writable — USING IT ANYWAY (user forbids the scoped "
-                                "fallback; reads still work, files are managed over SFTP)", preferred.c_str());
-        }
-        return preferred;
+        return result;
     }
 
     void init()
@@ -280,17 +258,13 @@ namespace paths
             __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
                                 "paths: JNI resolution failed — using /proc/self/cmdline package: %s", pkg.c_str());
 
-            // FORCE the unscoped public path — same rule as resolve_via_jni():
-            // no scoped fallback, ever. The user deleted that folder and forbids
-            // its return; root + LEGACY_STORAGE makes the public path usable.
-            ensure_dir("/sdcard/UnrealModloader");
-            std::string candidate = "/sdcard/UnrealModloader/" + pkg;
+            std::string candidate = "/data/user/0/" + pkg + "/files/modloader";
             ensure_dir(candidate);
             s_data_dir = candidate;
             if (!verify_writable(candidate))
             {
                 __android_log_print(ANDROID_LOG_WARN, LOG_TAG,
-                                    "paths: %s not verified writable — USING IT ANYWAY (no scoped fallback)",
+                                    "paths: %s not verified writable",
                                     candidate.c_str());
             }
         }

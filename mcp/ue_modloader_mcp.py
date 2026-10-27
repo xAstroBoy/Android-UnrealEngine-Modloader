@@ -80,14 +80,11 @@ GAMES = {
 
 # Storage model (see memory: lsposed-storage-appop-gotcha).
 # The PUBLIC store is the single source of truth — all mods/logs/SDK live here and
-# it's MTP/SFTP-visible. A root bind-mount mirrors it ONTO the game's scoped dir so
-# the injected modloader (which resolves its data dir to the scoped path because
-# MANAGE_EXTERNAL_STORAGE is never granted) reads/writes the public store
-# transparently. Nothing should live in the scoped path directly.
+# Public files are staging inputs. The active loader uses the game's private dir.
 PUBLIC_DIR_TMPL = "/sdcard/UnrealModloader/{pkg}"          # == /data/media/0/UnrealModloader/<pkg>
 PUBLIC_DIR_ABS_TMPL = "/data/media/0/UnrealModloader/{pkg}"
-SCOPED_DIR_TMPL = "/sdcard/Android/data/{pkg}/files/modloader"
-SCOPED_DIR_ABS_TMPL = "/data/media/0/Android/data/{pkg}/files/modloader"
+SCOPED_DIR_TMPL = "/data/user/0/{pkg}/files/modloader"
+SCOPED_DIR_ABS_TMPL = SCOPED_DIR_TMPL
 
 TOMBSTONE_DIR = "/data/tombstones"
 BRIDGE_PORT_DEFAULT = 19420
@@ -242,28 +239,26 @@ def public_data_dir(game=None):
 
 
 def scoped_data_dir(game=None):
-    """The game's scoped data dir (bind-mount target). Used for the mirror and for
-    cleaning up any stale files that leaked into scoped."""
+    """The game's private loader directory."""
     _, info = resolve_game(game)
     return SCOPED_DIR_TMPL.format(pkg=info["pkg"])
 
 
-# All file-facing tools operate on the public store.
 def device_data_dir(game=None):
-    """Back-compat alias: the modloader data dir we read/write = the public store."""
-    return public_data_dir(game)
+    """The active loader data dir, private to the target application."""
+    return scoped_data_dir(game)
 
 
 def _resolve_existing_file(game, rel):
     """Return a (path, root) tuple for a data-dir file, preferring the public store
     but falling back to the scoped path (root) if the mirror isn't active and the
     file only exists there. `rel` is like 'UEModLoader.log'."""
-    pub = "%s/%s" % (public_data_dir(game), rel)
-    if _file_exists(pub):
-        return pub, False
     scoped = "%s/%s" % (scoped_data_dir(game), rel)
     if _file_exists(scoped, root=True):
         return scoped, True
+    pub = "%s/%s" % (public_data_dir(game), rel)
+    if _file_exists(pub):
+        return pub, False
     return pub, False  # default to public (may not exist yet)
 
 
@@ -307,133 +302,42 @@ def run_device_script(script, magic_mount=False, root=True, timeout=180):
             pass
 
 
-# ─── public→scoped bind mirror (keeps everything out of the scoped path) ──────
-def _mirror_script(pkg):
-    """The exact bindPublicToScoped method: public store is truth, no-clobber
-    migrate anything the game wrote while unbound, world-readable, bind over scoped."""
-    pub = PUBLIC_DIR_ABS_TMPL.format(pkg=pkg)
-    scoped = SCOPED_DIR_ABS_TMPL.format(pkg=pkg)
-    return (
-        'PKG="%s"\n'
-        'PUB="%s"\n'
-        'SCOPED="%s"\n'
-        'mkdir -p "$PUB/mods"\n'
-        'if [ -d "$SCOPED" ]; then cp -an "$SCOPED/." "$PUB/" 2>/dev/null; fi\n'
-        'chmod -R 0777 "$PUB" 2>/dev/null\n'
-        'if mountpoint -q "$SCOPED"; then echo ALREADY-BOUND; '
-        'else mkdir -p "$SCOPED" 2>/dev/null; '
-        'mount --bind "$PUB" "$SCOPED" && echo BOUND-NOW || echo BIND-FAILED; fi\n'
-    ) % (pkg, pub, scoped)
-
-
-def ensure_mirror(game=None):
-    """Idempotently (re)establish the public→scoped bind so the modloader's scoped
-    data dir IS /sdcard/UnrealModloader/<pkg>. Returns 'ALREADY-BOUND' /
-    'BOUND-NOW' / 'BIND-FAILED: ...'.
-
-    Use a PLAIN root mount (su -c), not `su -M`. Verified on-device: binding
-    /data/media/0/UnrealModloader/<pkg> over /data/media/0/Android/data/<pkg>/
-    files/modloader works because those are the REAL ext4 paths (not the FUSE
-    /sdcard view), and the kernel propagates the mount to the other namespaces
-    (/mnt/installer/0/..., /mnt/androidwritable/0/...) on its own — so the app
-    sees it through FUSE with no mount-master trickery. `su -M` was only ever
-    needed to reach an already-running app and is what used to HANG, which is why
-    a previous pass replaced this bind with a copy (sync_scoped) and let the two
-    stores silently diverge. Bind while the game is STOPPED (game_launch
-    force-stops first) and it is reliable; keep su -M purely as a last resort for
-    a live process.
-    """
-    _, info = resolve_game(game)
-    try:
-        r = run_device_script(_mirror_script(info["pkg"]), root=True, timeout=60)
-        out = (r["stdout"] or "").strip()
-    except AdbError as e:
-        out = ""
-    if "ALREADY-BOUND" in out:
-        return "ALREADY-BOUND"
-    if "BOUND-NOW" in out:
-        return "BOUND-NOW"
-    # Last resort: the game is live and holds its own mount namespace.
-    try:
-        r = run_device_script(_mirror_script(info["pkg"]), magic_mount=True, timeout=45)
-        out2 = (r["stdout"] or "").strip()
-        if "ALREADY-BOUND" in out2:
-            return "ALREADY-BOUND"
-        if "BOUND-NOW" in out2:
-            return "BOUND-NOW (su -M)"
-        out = out2 or out
-    except AdbError as e:
-        out = out or str(e)
-    return "BIND-FAILED: %s" % (out or "unknown")
-
-
-def _sync_script(pkg):
-    """Mirror the public store's mods dir INTO the scoped path the injected
-    modloader actually reads. This replaces the `su -M` bind mirror, which lives
-    in the global mount namespace and is invisible to an already-running game
-    (and hangs). A plain root COPY always reaches the modloader. Reflects the
-    full public mods folder — additions AND deletions — then makes every file
-    world-readable so the game process can load it."""
-    pub = PUBLIC_DIR_ABS_TMPL.format(pkg=pkg)
-    scoped = SCOPED_DIR_ABS_TMPL.format(pkg=pkg)
-    return (
-        'PUB="%s"\n'
-        'SCOPED="%s"\n'
-        'if [ ! -d "$PUB/mods" ]; then echo "NO-PUBLIC"; exit 0; fi\n'
-        'mkdir -p "$SCOPED/mods"\n'
-        # ── The guard that has to come FIRST ──────────────────────────────────
-        # If the bind mirror is up, $SCOPED IS $PUB — the same directory through a
-        # bind mount — and the `rm -rf` below would DELETE THE SOURCE, then copy an
-        # empty dir onto itself. That is not hypothetical: it wiped a freshly
-        # deployed 23-mod set while still reporting "pushed 23/23", because the
-        # push genuinely succeeded and the sync ate it afterwards.
-        # Compare device:inode, not the path strings — a bind mount makes two
-        # different paths the same directory, which is the whole point of it.
-        'PI=$(stat -c "%%d:%%i" "$PUB/mods" 2>/dev/null)\n'
-        'SI=$(stat -c "%%d:%%i" "$SCOPED/mods" 2>/dev/null)\n'
-        'if [ -n "$PI" ] && [ "$PI" = "$SI" ]; then echo "SAME-DIR-NOOP"; exit 0; fi\n'
-        'OWN=$(stat -c "%%u:%%g" "$SCOPED" 2>/dev/null)\n'
-        'rm -rf "$SCOPED/mods"/* 2>/dev/null\n'
-        'cp -a "$PUB/mods/." "$SCOPED/mods/" 2>/dev/null\n'
-        '[ -n "$OWN" ] && chown -R "$OWN" "$SCOPED/mods" 2>/dev/null\n'
-        'chmod -R 0777 "$SCOPED/mods" 2>/dev/null\n'
-        'restorecon -R "$SCOPED" 2>/dev/null\n'
-        'echo "SYNCED:$(ls -1 "$SCOPED/mods" 2>/dev/null | wc -l)"\n'
-    ) % (pub, scoped)
-
-
+# ─── mount-free public source -> app-private copy ────────────────────────────
 def sync_scoped(game=None):
-    """REMOVED — this function DESTROYED mod deployments. Use ensure_mirror().
+    """Copy editable public mod files to the game's real app-owned directory.
 
-    It ran `rm -rf "$SCOPED/mods"/*` and then copied public -> scoped. With the
-    bind mirror active — which is the NORMAL state, and the whole design — $SCOPED
-    *is* $PUB (one directory, two paths), so the rm deleted the very mods it was
-    about to copy and the cp copied an empty dir onto itself. Observed live: a
-    freshly deployed 23-mod set wiped seconds after "pushed 23/23", twice, and
-    game_launch called this on EVERY launch.
-
-    The copy model was wrong to begin with: two real directories silently diverge.
-    ensure_mirror() bind-mounts the public store onto the scoped path, so there is
-    only ever ONE store and nothing to sync. Nothing may call this again.
+    No bind mount, symlink, storage permission prompt or modified game APK is
+    involved. The loader reads the private copy and writes its logs there.
     """
-    return ("SYNC-REMOVED: sync_scoped deleted mods when the bind was active "
-            "(rm -rf on what is the same dir as the source). Use ensure_mirror(); "
-            "the boot script /data/adb/service.d/98-uml-mirror.sh binds every "
-            "package automatically.")
-
-
-def _sync_scoped_disabled(game=None):
     _, info = resolve_game(game)
+    pkg = info["pkg"]
+    pub = PUBLIC_DIR_ABS_TMPL.format(pkg=pkg)
+    private = SCOPED_DIR_ABS_TMPL.format(pkg=pkg)
+    app = "/data/user/0/" + pkg
+    script = (
+        'PUB="%s"\nAPP="%s"\nDEST="%s"\n' % (pub, app, private)
+        + '[ -d "$APP" ] || { echo NO-APP; exit 0; }\n'
+        + '[ -d "$PUB/mods" ] || { echo NO-PUBLIC; exit 0; }\n'
+        + 'OWNER=$(stat -c "%u:%g" "$APP" 2>/dev/null)\n'
+        + '[ -n "$OWNER" ] || { echo NO-OWNER; exit 1; }\n'
+        + 'mkdir -p "$DEST/mods" || exit 1\n'
+        + 'cp -a "$PUB/mods/." "$DEST/mods/" || exit 1\n'
+        + 'chown -R "$OWNER" "$DEST"\n'
+        + 'chmod -R u+rwX "$DEST"\n'
+        + 'restorecon -R "$DEST" >/dev/null 2>&1\n'
+        + 'echo SYNCED:$(find "$DEST/mods" -mindepth 1 -maxdepth 1 -type d | wc -l)\n'
+    )
     try:
-        r = run_device_script(_sync_script(info["pkg"]), root=True, timeout=60)
+        r = run_device_script(script, root=True, timeout=60)
     except AdbError as e:
         return "SYNC-FAILED: %s" % e
     out = (r["stdout"] or "").strip().splitlines()
-    for line in reversed(out):
-        if line.startswith("SYNCED:") or line in ("NO-PUBLIC", "SAME-DIR-NOOP"):
-            return line
-    return "SYNC-FAILED: %s" % (out or (r["stderr"] or "").strip() or "unknown")
+    return out[-1] if r["rc"] == 0 and out else "SYNC-FAILED: %s" % (r["stderr"] or out)
 
+
+def ensure_mirror(game=None):
+    """Compatibility alias for callers; this only copies files."""
+    return sync_scoped(game)
 
 # ─── Bridge (TCP 127.0.0.1:19420) ─────────────────────────────────────────────
 _FWD_DONE = {"val": False}
@@ -1010,47 +914,16 @@ def bridge_raw(command: str, params_json: str = "{}") -> str:
         return "ERROR: %s" % e
 
 
-# ═══ Storage mirror ═══════════════════════════════════════════════════════════
+# ═══ App-private mod copy ═══════════════════════════════════════════════════
 @mcp.tool()
 def mirror(game: str = "", action: str = "status") -> str:
-    """Manage the public->scoped bind mirror that keeps ALL mods/logs/SDK in the
-    public store (/sdcard/UnrealModloader/<pkg>) and out of the game's scoped dir.
-
-    action:
-      status  — is the scoped dir currently a bind mount? (checked in the running
-                game's namespace when the game is up)
-      on/repair — (re)establish the bind in the global namespace via `su -M`,
-                migrate+chmod the public store. Reaches a running game immediately.
-      off     — unmount the scoped bind (public store is untouched).
-
-    The bind does not survive reboot; your boot script 98-uml-mirror.sh re-creates
-    it, and the LSPosed module re-binds at each launch. Use this to force it now."""
+    """Legacy command name; syncs files into the game directory without mounts."""
     key, info = resolve_game(game)
-    pkg = info["pkg"]
-    a = action.lower().strip()
-    scoped = SCOPED_DIR_ABS_TMPL.format(pkg=pkg)
-    if a in ("on", "repair"):
-        st = ensure_mirror(key)
-        return "mirror %s -> %s\n  public: %s\n  scoped: %s" % (
-            pkg, st, public_data_dir(key), scoped)
-    if a == "off":
-        r = run_device_script('umount "%s" 2>&1 && echo UNMOUNTED || echo "not mounted / %s"' % (scoped, "busy"),
-                              magic_mount=True, timeout=30)
-        return "mirror off %s: %s" % (pkg, (r["stdout"] or r["stderr"] or "").strip())
-    # status — check both global shell and (if running) the game's namespace
-    pid = _pid_of(pkg)
-    script = (
-        'SCOPED="%s"\n'
-        'mountpoint -q "$SCOPED" && echo "global: BOUND" || echo "global: NOT-BOUND"\n'
-    ) % scoped
-    if pid:
-        script += 'nsenter -t %s -m -- sh -c \'mountpoint -q "%s" && echo "game(%s): BOUND" || echo "game(%s): NOT-BOUND"\' 2>/dev/null\n' % (
-            pid, scoped, pid, pid)
-    r = run_device_script(script, root=True, timeout=30)
-    return "mirror status %s:\n  public: %s\n  scoped: %s\n  %s" % (
-        pkg, public_data_dir(key), scoped,
-        "\n  ".join((r["stdout"] or "").strip().splitlines()) or "(unknown)")
-
+    if action.lower().strip() in ("on", "repair", "sync"):
+        return "private-copy %s: %s" % (info["pkg"], sync_scoped(key))
+    if action.lower().strip() == "status":
+        return "private-copy %s: %s" % (info["pkg"], scoped_data_dir(key))
+    return "No mount is used; there is nothing to unmount."
 
 # ═══ Deploy / lifecycle ═══════════════════════════════════════════════════════
 def _iter_local_mods(game):
@@ -1308,20 +1181,13 @@ def game_status(game: str = "") -> str:
 def game_launch(game: str = "") -> str:
     """Force-stop then relaunch the game and set up the bridge port-forward.
 
-    On EVERY launch it first refreshes the scoped mods path from the public store
-    (sync_scoped) so the injected modloader loads the current mod set — the old
-    public->scoped bind mirror doesn't reach a freshly-started game. Launches via
-    the game's configured `activity` (VR apps have no LAUNCHER category, so
-    `monkey -c LAUNCHER` fails); falls back to monkey when no activity is set."""
+    Copies public mod sources into the app's real private files directory before
+    launch. No bind mount or symlink is created."""
     key, info = resolve_game(game)
     pkg = info["pkg"]
     adb_shell("am force-stop %s" % pkg, timeout=20)
     time.sleep(0.5)
-    # (Re)establish the public->scoped BIND before the app starts. The game is
-    # stopped here, which is exactly when a plain root mount is reliable — so the
-    # modloader's scoped data dir literally IS /sdcard/UnrealModloader/<pkg>:
-    # one store, nothing to copy, nothing to go stale. Bind mounts do not survive
-    # a reboot, hence doing it on every launch.
+    # Copy editable public sources to app-owned files before injection.
     sync_status = ensure_mirror(key)
     act = info.get("activity")
     if act:
@@ -1404,18 +1270,18 @@ def _log_common(game, remote_name, delete):
     key, info = resolve_game(game)
     ddir = device_data_dir(key)
     remote = "%s/%s" % (ddir, remote_name)
-    exists = adb_shell('[ -f "%s" ] && stat -c "%%Y %%s" "%s" || echo MISSING' % (remote, remote))
+    exists = adb_shell_root('[ -f "%s" ] && stat -c "%%Y %%s" "%s" || echo MISSING' % (remote, remote))
     meta = (exists["stdout"] or "").strip()
     if "MISSING" in meta or not meta:
         return "%s: not present on device (%s)" % (remote_name, remote)
     local = os.path.join(_sessions_dir(), "%s_%s" % (_ts(), remote_name))
-    ok, info2 = _pull_device_file(remote, local)
+    ok, info2 = _pull_device_file(remote, local, root=True)
     if not ok:
         return "ERROR pulling %s: %s" % (remote_name, info2)
     body = _read_local(local)
     footer = ""
     if delete:
-        adb_shell('rm -f "%s"' % remote)
+        adb_shell_root('rm -f "%s"' % remote)
         footer = "\n\n[deleted from device; archived at %s]" % local
     else:
         footer = "\n\n[archived at %s — device copy left intact]" % local
@@ -1450,7 +1316,7 @@ def livelog(game: str = "", lines: int = 200) -> str:
     key, info = resolve_game(game)
     ddir = device_data_dir(key)
     remote = "%s/UEModLoader.log" % ddir
-    r = adb_shell('tail -n %d "%s" 2>/dev/null || echo "(no log)"' % (int(lines), remote), timeout=30)
+    r = adb_shell_root('tail -n %d "%s" 2>/dev/null || echo "(no log)"' % (int(lines), remote), timeout=30)
     return (r["stdout"] or "(no output)").rstrip()
 
 

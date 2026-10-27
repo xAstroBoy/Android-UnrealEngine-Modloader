@@ -55,9 +55,12 @@ namespace ue
     constexpr uint32_t FNAMEPOOL_TO_BLOCKS = 0x10;
     constexpr uint32_t FNAMEPOOL_CURRENT_BLOCK = 0x08;
     constexpr uint32_t FNAMEPOOL_CURRENT_BYTE = 0x0C;
-    constexpr uint32_t FNAMENTRY_HEADER_SIZE = 2;
-    constexpr uint32_t FNAMENTRY_LEN_SHIFT = 6;
-    constexpr uint32_t FNAME_STRIDE = 2;
+    // Runtime-probed by the reflection walker. UE forks may prefix each entry
+    // with a 32-bit comparison index and use a different header encoding.
+    inline uint32_t FNAMENTRY_HEADER_OFFSET = 0;
+    inline uint32_t FNAMENTRY_HEADER_SIZE = 2;
+    inline uint32_t FNAMENTRY_LEN_SHIFT = 6;
+    inline uint32_t FNAME_STRIDE = 2;
     constexpr uint32_t FNAME_MAX_BLOCKS = 8192;
     constexpr uint32_t FNAME_BLOCK_BITS = 16;
 
@@ -99,13 +102,13 @@ namespace ue
         constexpr uint32_t CLASS_PRIVATE = 0x10;
         constexpr uint32_t FNAME_INDEX = 0x18;
         constexpr uint32_t FNAME_NUMBER = 0x1C;
-        constexpr uint32_t OUTER_PRIVATE = 0x20;
+        inline uint32_t OUTER_PRIVATE = 0x20;
     }
 
     // ═══ UField offsets ═════════════════════════════════════════════════════
     namespace ufield
     {
-        constexpr uint32_t NEXT = 0x28;
+        inline uint32_t NEXT = 0x28;
     }
 
     // ═══ UStruct offsets (runtime-configurable, defaults = RE4 VR) ═════════

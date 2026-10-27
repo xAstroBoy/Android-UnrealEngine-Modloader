@@ -2724,6 +2724,21 @@ namespace lua_bindings
         if (!ue::is_mapped_ptr(addr)) return 0;
         return *reinterpret_cast<uint32_t*>(addr); });
 
+        // Write a bool return value in a ProcessEvent pre-hook using the
+        // runtime-discovered UFunction layout. Mods must not guess offsets in
+        // the parameter buffer: even a one-byte enum can have a two-byte frame.
+        lua.set_function("SetHookReturnBool", [](void *func_ptr, void *parms, bool value) -> bool
+                         {
+        auto *func = reinterpret_cast<ue::UFunction *>(func_ptr);
+        if (!func || !parms || !ue::is_mapped_ptr(func)) return false;
+        uint16_t frame_size = ue::ufunc_get_parms_size(func);
+        uint16_t return_off = ue::ufunc_get_return_value_offset(func);
+        if (frame_size == 0 || frame_size > 4096 || return_off >= frame_size) return false;
+        auto *target = reinterpret_cast<uint8_t *>(parms) + return_off;
+        if (!ue::is_mapped_ptr(target)) return false;
+        *target = value ? 1 : 0;
+        return true; });
+
         lua.set_function("ReadU64", [](void *addr) -> double
                          {
         if (!ue::is_mapped_ptr(addr)) return 0.0;

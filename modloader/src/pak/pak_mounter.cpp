@@ -86,6 +86,11 @@ namespace pak_mounter
         return "/sdcard/UnrealModloader/" + pkg + "/paks";
     }
 
+    static std::string private_paks_path_for_pkg(const std::string &pkg)
+    {
+        return "/data/user/0/" + pkg + "/files/modloader/paks";
+    }
+
     static std::string scoped_paks_path_for_pkg(const std::string &pkg)
     {
         return "/sdcard/Android/data/" + pkg + "/files/modloader/paks";
@@ -115,6 +120,8 @@ namespace pak_mounter
 
     static std::string best_paks_path_for_pkg(const std::string &pkg)
     {
+        std::string priv = private_paks_path_for_pkg(pkg);
+        if (dir_has_readable_pak(priv)) return priv;
         std::string pub = public_paks_path_for_pkg(pkg);
         if (dir_has_readable_pak(pub))
         {
@@ -995,6 +1002,7 @@ namespace pak_mounter
         const std::string &pkg = game_profile::package_name();
         if (!pkg.empty())
         {
+            add(private_paks_path_for_pkg(pkg));
             add(public_paks_path_for_pkg(pkg));
             add(scoped_paks_path_for_pkg(pkg));
         }

@@ -16,7 +16,7 @@ namespace config
 
     // ═══ Default values ═════════════════════════════════════════════════════
     // These MUST match the header docs, build_defaults(), and safe_get() fallbacks.
-    static bool s_auto_dump_on_boot = true;
+    static bool s_auto_dump_on_boot = false;
     static bool s_auto_dump_on_level_change = false;
     static bool s_object_monitor_enabled = false;
     static int s_monitor_poll_interval_ms = 5000;
@@ -65,7 +65,7 @@ namespace config
         j["crash_guard_quarantine_threshold"] = 20;
         j["dotnet_enabled"] = false;   // C#/.NET off by default — see s_dotnet_enabled
         // SDK dump settings
-        j["auto_dump_on_boot"] = true;
+        j["auto_dump_on_boot"] = false;
         j["auto_dump_on_level_change"] = false;
         // Object monitor
         j["object_monitor_enabled"] = false;
@@ -155,7 +155,7 @@ namespace config
         // key existed has no "dotnet_enabled", and a `true` fallback would silently
         // re-enable the managed host on every device that already has a config.
         s_dotnet_enabled = safe_get<bool>(j, "dotnet_enabled", false);
-        s_auto_dump_on_boot = safe_get<bool>(j, "auto_dump_on_boot", true);
+        s_auto_dump_on_boot = safe_get<bool>(j, "auto_dump_on_boot", false);
         s_auto_dump_on_level_change = safe_get<bool>(j, "auto_dump_on_level_change", false);
         s_object_monitor_enabled = safe_get<bool>(j, "object_monitor_enabled", false);
         s_monitor_poll_interval_ms = safe_get<int>(j, "monitor_poll_interval_ms", 5000);

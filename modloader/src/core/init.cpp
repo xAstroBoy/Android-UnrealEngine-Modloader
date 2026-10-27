@@ -129,6 +129,7 @@ namespace init
         const int poll_ms = 100;
         int waited = 0;
         int last_log = -2000;
+        static ue::UObject *discovered_world = nullptr;
 
         while (waited < timeout_ms)
         {
@@ -136,6 +137,26 @@ namespace init
             bool world_ptr_ok = false;
             bool runtime_world_ok = false;
             std::string world_name;
+
+            // A stripped engine may have no discoverable GWorld global. The
+            // reflection walk has already populated the object graph here, so
+            // resolve a live World without depending on ProcessEvent traffic.
+            if (!symbols::GWorld && waited % 5000 == 0)
+            {
+                for (ue::UObject *candidate : reflection::find_all_instances("World"))
+                {
+                    if (!candidate || !ue::is_valid_ptr(candidate))
+                        continue;
+                    std::string name = reflection::get_short_name(candidate);
+                    if (name.empty() || starts_with(name, "Default__"))
+                        continue;
+                    discovered_world = candidate;
+                    symbols::GWorld = &discovered_world;
+                    logger::log_info("DEFER", "GWorld resolved from live World instance: %s (%p)",
+                                     name.c_str(), (void *)candidate);
+                    break;
+                }
+            }
 
             if (symbols::GWorld)
             {

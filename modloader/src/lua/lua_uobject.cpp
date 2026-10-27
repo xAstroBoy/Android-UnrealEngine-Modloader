@@ -27,9 +27,26 @@
 #include <unordered_map>
 #include <dlfcn.h>
 #include <unwind.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 namespace lua_uobject
 {
+    static bool safe_lua_object_header(const ue::UObject *obj)
+    {
+        if (!ue::is_valid_ptr(obj)) return false;
+        uint8_t header[0x20] = {};
+        struct iovec local { header, sizeof(header) };
+        struct iovec remote { const_cast<ue::UObject *>(obj), sizeof(header) };
+        if (::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) != sizeof(header))
+            return false;
+        ue::UClass *cls = nullptr;
+        int32_t index = -1;
+        std::memcpy(&cls, header + ue::uobj::CLASS_PRIVATE, sizeof(cls));
+        std::memcpy(&index, header + ue::uobj::INTERNAL_INDEX, sizeof(index));
+        return ue::is_valid_ptr(cls) && ue::is_mapped_ptr(cls)
+            && index >= 0 && index < 0x200000;
+    }
     static bool call_ufunction_bg(sol::state_view lua, ue::UObject *obj,
                                   const std::string &func_name, sol::variadic_args va);
     static bool call_ufunction_bg_raw(ue::UObject *obj,
@@ -894,7 +911,9 @@ namespace lua_uobject
             return std::max(clamp_elem(), static_cast<size_t>(16));
 
         case reflection::PropType::TextProperty:
-            return std::max(clamp_elem(), static_cast<size_t>(24));
+            // UE5 FText can occupy 16 bytes; forcing 24 rejects valid
+            // 16-byte UFunction parameter frames and can overflow writes.
+            return clamp_elem();
 
         case reflection::PropType::StructProperty:
         case reflection::PropType::ArrayProperty:
@@ -1419,7 +1438,7 @@ namespace lua_uobject
     // when UE4 later destroys it (e.g., via SetText), it calls FMemory::Free
     // on data allocated by FMemory::Malloc — no allocator mismatch.
     // Writes the resulting 24-byte FText directly to out_ftext.
-    static bool ftext_from_string_via_kismet(void *out_ftext, const std::string &str)
+    static bool ftext_from_string_via_kismet(void *out_ftext, const std::string &str, size_t out_size = 24)
     {
         static ue::UObject *s_cdo = nullptr;
         static ue::UFunction *s_func = nullptr;
@@ -1508,8 +1527,9 @@ namespace lua_uobject
             return false;
         }
 
-        // Copy the 24-byte FText return value to the output buffer
-        std::memcpy(out_ftext, params_buf.data() + s_ret_offset, 24);
+        if (out_size < 16 || s_ret_offset + out_size > params_buf.size())
+            return false;
+        std::memcpy(out_ftext, params_buf.data() + s_ret_offset, out_size);
 
         // DO NOT delete[] wbuf — ProcessEvent may have already freed the FString
         // data via FMemory::Free. Accept a small leak for safety.
@@ -2251,12 +2271,12 @@ namespace lua_uobject
                 return false;
             }
             // Destroy old FText (decrement refcount)
-            if (symbols::FText_Dtor)
+            if (prop.element_size >= 24 && symbols::FText_Dtor)
             {
                 symbols::FText_Dtor(base + prop.offset);
             }
             // Create new FText via ProcessEvent (UE4 allocator)
-            if (!ftext_from_string_via_kismet(base + prop.offset, str))
+            if (!ftext_from_string_via_kismet(base + prop.offset, str, prop.element_size))
             {
                 // Fallback to arm64 asm if ProcessEvent approach fails
                 if (symbols::FText_FromString)
@@ -2736,7 +2756,7 @@ namespace lua_uobject
                 }
                 if (!str.empty())
                 {
-                    if (!ftext_from_string_via_kismet(param_ptr, str))
+                    if (!ftext_from_string_via_kismet(param_ptr, str, pi.element_size))
                     {
                         // Fallback to arm64 asm
                         if (symbols::FText_FromString && symbols::FText_Ctor)
@@ -3805,7 +3825,7 @@ namespace lua_uobject
                                      sol::meta_function::to_string, [](const LuaUObject &self) -> std::string
                                      {
             if (!self.ptr) return "UObject(nil)";
-            if (!ue::is_valid_ptr(self.ptr)) {
+            if (!safe_lua_object_header(self.ptr)) {
                 char buf[64];
                 snprintf(buf, sizeof(buf), "UObject(dead @0x%lX)", (unsigned long)(uintptr_t)self.ptr);
                 return std::string(buf);
@@ -3826,21 +3846,21 @@ namespace lua_uobject
 
                                      // ── Core methods ──
                                      "IsValid", [](const LuaUObject &self) -> bool
-                                     { return self.ptr && ue::is_valid_ptr(self.ptr) && ue::is_valid_uobject(self.ptr); },
+                                     { return safe_lua_object_header(self.ptr); },
 
                                      "GetName", [](const LuaUObject &self) -> std::string
                                      {
-            if (!self.ptr) return "";
+            if (!safe_lua_object_header(self.ptr)) return "";
             return reflection::get_short_name(self.ptr); },
 
                                      "GetFullName", [](const LuaUObject &self) -> std::string
                                      {
-            if (!self.ptr) return "";
+            if (!safe_lua_object_header(self.ptr)) return "";
             return reflection::get_full_name(self.ptr); },
 
                                      "GetClass", [](sol::this_state ts, const LuaUObject &self) -> sol::object
                                      {
-            if (!self.ptr) return sol::nil;
+            if (!safe_lua_object_header(self.ptr)) return sol::nil;
             ue::UClass* cls = ue::uobj_get_class(self.ptr);
             if (!cls) return sol::nil;
             LuaUObject wrapped;
@@ -3849,7 +3869,7 @@ namespace lua_uobject
 
                                      "GetClassName", [](const LuaUObject &self) -> std::string
                                      {
-            if (!self.ptr) return "";
+            if (!safe_lua_object_header(self.ptr)) return "";
             ue::UClass* cls = ue::uobj_get_class(self.ptr);
             if (!cls) return "";
             return reflection::get_short_name(reinterpret_cast<const ue::UObject*>(cls)); },
@@ -3868,7 +3888,7 @@ namespace lua_uobject
                                      "GetOuter", [](sol::this_state ts, const LuaUObject &self) -> sol::object
                                      {
             sol::state_view lua(ts);
-            if (!self.ptr) return sol::nil;
+            if (!safe_lua_object_header(self.ptr)) return sol::nil;
             ue::UObject* outer = ue::uobj_get_outer(self.ptr);
             if (!outer) return sol::nil;
             LuaUObject wrapped;

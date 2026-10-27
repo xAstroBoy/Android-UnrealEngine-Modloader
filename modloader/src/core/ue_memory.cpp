@@ -69,6 +69,20 @@ namespace ue_memory
                              (void *)gmalloc_ptr_addr);
             return false;
         }
+        // A game update can move this global while leaving the old address
+        // readable. It then contains instruction bytes rather than FMalloc*.
+        // Never dispatch through such a value (PFXVR 1.10 did exactly that).
+        if (!safe_call::probe_read(gmalloc_instance, sizeof(void *)))
+        {
+            logger::log_warn("UE_MEM", "GMalloc candidate %p is not mapped; refusing stale offsets", gmalloc_instance);
+            return false;
+        }
+        void *vtable = *reinterpret_cast<void **>(gmalloc_instance);
+        if (!vtable || !safe_call::probe_read(vtable, sizeof(void *)))
+        {
+            logger::log_warn("UE_MEM", "GMalloc candidate %p has no readable vtable; refusing stale offsets", gmalloc_instance);
+            return false;
+        }
 
         // Resolve function pointers directly by offset
         auto fn_malloc = reinterpret_cast<FnMalloc>(base + MALLOC_OFFSET_PFXVR);
@@ -112,7 +126,7 @@ namespace ue_memory
             return true;
         }
 
-        logger::log_warn("UE_MEM", "UE memory allocator NOT available — TMap growth will fall back to libc malloc");
+        logger::log_warn("UE_MEM", "UE memory allocator NOT available — engine-owned array growth deferred");
         return false;
     }
 

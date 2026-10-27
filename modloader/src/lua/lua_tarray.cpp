@@ -56,6 +56,13 @@ namespace lua_tarray
     // Returns new buffer (already registered as owned). old_data may be freed.
     static void *grow_buffer(void *old_data, int32_t old_count, int32_t elem_size, int32_t new_max)
     {
+        // Engine-owned arrays must be grown with the engine allocator. A libc
+        // buffer handed back to Unreal may later be freed by FMallocBinned2.
+        if (!ue_memory::available())
+        {
+            logger::log_warn("TMAP", "Growth deferred: UE allocator unresolved for this game build");
+            return nullptr;
+        }
         size_t new_bytes = static_cast<size_t>(new_max) * elem_size;
         size_t old_bytes = static_cast<size_t>(old_count) * elem_size;
 

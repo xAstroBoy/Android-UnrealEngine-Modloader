@@ -22,7 +22,7 @@
 --   FIX: extensive per-step logging so failures are visible in logcat.
 -- ============================================================================
 local TAG = "PFX_ModMenu"
-Log(TAG .. ": Loading v10...")
+Log(TAG .. ": Loading v11...")
 
 -- ============================================================================
 -- HELPERS
@@ -64,8 +64,12 @@ end
 
 local function set_button_text(btn, text)
     if not is_live(btn) then return false end
-    pcall(function() btn:Call("SetTitleText", text) end)
-    pcall(function() btn:Set("Button Title Text", text) end)
+    -- FText conversion invokes ProcessEvent. Run it after startup on the game
+    -- thread; an off-thread synchronous conversion can stall init for 8s and
+    -- queue an uninitialized FText into SetTitleText.
+    ExecuteInGameThreadWithDelay(100, function()
+        if is_live(btn) then pcall(function() btn:Call("SetTitleText", text) end) end
+    end)
     return true
 end
 
@@ -547,6 +551,7 @@ end
 -- Always clears and rebuilds — handles widget lifecycle correctly.
 -- Uses name_to_idx (string-keyed) for reliable dispatch.
 -- ============================================================================
+local build_generation = 0
 local function build_mod_panel_on(w)
     if not is_live(w) then
         Log(TAG .. ": build: settings widget not live")
@@ -625,8 +630,13 @@ local function build_mod_panel_on(w)
         pcall(function() title:Set("IsEnabled", false) end)
     end
 
-    -- Action rows
+    -- Build a few widgets per frame. Creating the whole panel in one tick
+    -- stalls VR rendering and can exhaust transient widget memory.
+    build_generation = build_generation + 1
+    local this_build = build_generation
     for idx = 1, #ACTIONS do
+      ExecuteInGameThreadWithDelay(math.floor((idx - 1) / 4) * 16, function()
+        if this_build ~= build_generation or not is_live(llc) then return end
         local a = ACTIONS[idx]
         if not a then goto continue end
 
@@ -729,14 +739,17 @@ local function build_mod_panel_on(w)
         end
 
         ::continue::
+      end)
     end
 
-    local final = 0
-    pcall(function() final = llc:Call("GetChildrenCount") end)
-    Log(TAG .. ": build: done on " .. wname .. " — " .. final .. " children, " .. registered .. " registered")
-
-    pcall(function() w:Call("ResetScroll") end)
-    return registered > 0
+    ExecuteInGameThreadWithDelay(math.ceil(#ACTIONS / 4) * 16 + 16, function()
+        if this_build ~= build_generation or not is_live(llc) then return end
+        local final = 0
+        pcall(function() final = llc:Call("GetChildrenCount") end)
+        Log(TAG .. ": build: done on " .. wname .. " — " .. final .. " children, " .. registered .. " registered")
+        pcall(function() w:Call("ResetScroll") end)
+    end)
+    return true
 end
 
 -- ============================================================================
@@ -764,8 +777,8 @@ local ok2, err2 = pcall(function()
         local clicked = ctx_name(widget_param)
         Log(TAG .. ": NAV_CLICK clicked=" .. clicked)
 
-        -- Always rebuild: handles widget lifecycle (destroy/recreate on tab switch)
-        pcall(function() build_mod_panel_on(settings) end)
+        -- The click parameter is empty in this build. The button callback
+        -- below carries the actual WBP_Button_Legal identity.
 
         pcall(function() settings:Call("ResetScroll") end)
     end)
@@ -792,6 +805,18 @@ local ok4, err4 = pcall(function()
             click_stats.hits = click_stats.hits + 1
             local nm = ctx_name(ctx)
             Log(TAG .. ": BTN_CLICK nm=[" .. nm .. "] hits=" .. click_stats.hits)
+
+            if nm == "WBP_Button_Legal" then
+                ExecuteInGameThreadWithDelay(80, function()
+                    pcall(rename_legal_button_all)
+                    local all = nil
+                    pcall(function() all = FindAllOf("WBP_WristMenuSettings_C") end)
+                    for _, settings in ipairs(all or {}) do
+                        if is_live(settings) then pcall(function() build_mod_panel_on(settings) end) end
+                    end
+                end)
+                return
+            end
 
             local idx = name_to_idx[nm]
             if not idx then
@@ -955,7 +980,7 @@ pcall(function()
 end)
 
 -- ============================================================================
-Log(TAG .. ": v10 ready — " .. #ACTIONS .. " items")
+Log(TAG .. ": v11 ready — " .. #ACTIONS .. " items")
 Log(TAG .. ": OPEN wrist menu -> Settings (gear) -> tap MODS tab")
 Log(TAG .. ": BRIDGE: modmenu_status | modmenu_exec <N> | modmenu_rebuild")
-Log(TAG .. ": KEY FIX v10: ExecuteUbergraph ep=10 hook replaces broken BndEvt hook")
+Log(TAG .. ": Legal button click builds MODS panel via WBP_Button_Default_C hook")

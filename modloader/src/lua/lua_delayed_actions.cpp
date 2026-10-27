@@ -11,6 +11,7 @@
 #include <atomic>
 #include <algorithm>
 #include <thread>
+#include <unordered_map>
 
 namespace lua_delayed
 {
@@ -50,6 +51,9 @@ namespace lua_delayed
     static bool s_ticking = false;               // true while iterating s_actions
     static std::atomic<uint64_t> s_next_handle{1};
     static bool s_initialized = false;
+    struct PerfBucket { uint64_t calls = 0; double total_ms = 0; double max_ms = 0; };
+    static std::unordered_map<std::string, PerfBucket> s_perf;
+    static std::chrono::steady_clock::time_point s_perf_last_report;
 
     // ═══════════════════════════════════════════════════════════════════════
 
@@ -57,6 +61,8 @@ namespace lua_delayed
     {
         std::lock_guard<std::recursive_mutex> lock(s_mutex);
         s_actions.clear();
+        s_perf.clear();
+        s_perf_last_report = std::chrono::steady_clock::now();
         s_initialized = true;
         logger::log_info("DELAY", "Delayed action system initialized");
     }
@@ -127,14 +133,38 @@ namespace lua_delayed
                     action.cancelled = true;
                 }
 
+                auto callback_start = std::chrono::steady_clock::now();
                 auto result = action.callback();
+                double callback_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now() - callback_start).count();
+                auto &bucket = s_perf[action.owner.empty() ? "<unowned>" : action.owner];
+                bucket.calls++;
+                bucket.total_ms += callback_ms;
+                bucket.max_ms = std::max(bucket.max_ms, callback_ms);
                 if (!result.valid())
                 {
                     sol::error err = result;
                     logger::log_error("DELAY", "Delayed action %lu error: %s",
                                       (unsigned long)action.handle, err.what());
                 }
+                else if (action.is_loop && result.get_type() == sol::type::boolean && result.get<bool>())
+                {
+                    // Mods use `return true` to end one-shot poll/tap loops.
+                    // Previously the scheduler discarded the callback result,
+                    // leaving these loops alive indefinitely on the game thread.
+                    action.cancelled = true;
+                }
             }
+        }
+
+        if (std::chrono::steady_clock::now() - s_perf_last_report >= std::chrono::seconds(15))
+        {
+            for (const auto &[owner, bucket] : s_perf)
+                logger::log_info("PERF", "Lua delayed %s: %llu calls, %.2f ms total, %.2f ms max / 15s",
+                                 owner.c_str(), (unsigned long long)bucket.calls,
+                                 bucket.total_ms, bucket.max_ms);
+            s_perf.clear();
+            s_perf_last_report = std::chrono::steady_clock::now();
         }
 
         // Done iterating — merge any actions added during callbacks

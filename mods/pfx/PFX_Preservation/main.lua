@@ -418,7 +418,10 @@ local function scan_obb_chunks()
         local f = io.open(OBB_DIR .. n, "rb")
         if f then
             local sz = f:seek("end")
-            local rd = math.min(sz, 3 * 1024 * 1024)
+            -- The current OBB central directories fit in the final 256 KiB
+            -- (verified: all 12 embedded chunks are present there). Reading
+            -- 3 MiB from each OBB on the game thread caused a ~3 s stall.
+            local rd = math.min(sz, 256 * 1024)
             f:seek("end", -rd)
             local tail = f:read(rd) or ""
             f:close()
@@ -817,11 +820,15 @@ _G.PFX_Preservation = {
 -- ============================================================================
 -- AUTO-ACTIVATION
 -- ============================================================================
--- Delay to let subsystems initialize
+-- Delay to let subsystems initialize. Share one completion flag with the
+-- fallback timer so a successful first pass does not enumerate twice.
+local pres_auto_activated = false
 pcall(function()
     ExecuteWithDelay(3000, function()
+        if pres_auto_activated then return end
         Log(TAG .. ": Auto-activating preservation mode...")
-        activate_preservation()
+        local ok = pcall(activate_preservation)
+        if ok and #tables_found > 0 then pres_auto_activated = true end
     end)
 end)
 
@@ -843,7 +850,6 @@ Log(TAG .. ":   pres_table_info <idx>  — Dump table properties")
 Log(TAG .. ":   pres_own_table <idx>   — Force single table owned")
 
 -- Auto-activate after game is ready (retries every 10s via LoopAsync)
-local pres_auto_activated = false
 ExecuteWithDelay(10000, function()
     if pres_auto_activated then return end
     Log(TAG .. ": AUTO: attempting preservation activation...")
