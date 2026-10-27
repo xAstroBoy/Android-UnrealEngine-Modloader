@@ -68,12 +68,15 @@ end
 
 local function get_asset_manager()
     if is_live(cache.am) then return cache.am end
-    pcall(function() cache.am = FindFirstOf("PFXAssetManager") end)
+    -- The concrete subclasses are absent in this shipping build; the live
+    -- AssetManager carries the inherited acquire flag. Search it first to
+    -- avoid two full GUObjectArray misses on every cold resolution.
+    pcall(function() cache.am = FindFirstOf("AssetManager") end)
     if not is_live(cache.am) then
-        pcall(function() cache.am = FindFirstOf("YUPAssetManager") end)
+        pcall(function() cache.am = FindFirstOf("PFXAssetManager") end)
     end
     if not is_live(cache.am) then
-        pcall(function() cache.am = FindFirstOf("AssetManager") end)
+        pcall(function() cache.am = FindFirstOf("YUPAssetManager") end)
     end
     return cache.am
 end
@@ -135,7 +138,7 @@ local function set_auto_acquire_chunks(val)
 end
 
 -- ============================================================================
--- 3. OWNERSHIP BYPASS — Native hooks (Dobby, intercepts ALL callers)
+-- 3. OWNERSHIP BYPASS — reflected ProcessEvent hooks
 -- ============================================================================
 local function install_ownership_hooks()
     if bypass_active then
@@ -145,31 +148,30 @@ local function install_ownership_hooks()
 
     local count = 0
 
-    -- Use RegisterNativeHook for native-level interception (no ProcessEvent needed)
-    -- These hooks fire on EVERY call to the function, including from C++ code
-
-    -- IsTableOwned → always return true
+    -- The old native fallback address points into a different function in PFX
+    -- 1.10. Its AOB fails to resolve, and installing it caused a repeatable
+    -- GameThread null-vtable crash. Intercept the reflected UFunctions instead;
+    -- the debug unlock flag and IncludedInBaseGame still cover native paths.
     pcall(function()
-        local ok = RegisterNativeHook("PFXStoreManager::IsTableOwned", nil,
-            function(retval, self, tableInfo)
-                Log(TAG .. ": [NATIVE] IsTableOwned → forced true")
-                return true  -- override return to true
-            end, "pp>p")
-        if ok then count = count + 1; Log(TAG .. ": Native hook: IsTableOwned → true") end
+        RegisterPreHook("/Script/PFXVRQuest.PFXStoreManager:IsTableOwned",
+            function(self, funcPtr, parms)
+                if SetHookReturnBool(funcPtr, parms, true) then return "BLOCK" end
+            end)
+        count = count + 1
+        Log(TAG .. ": ProcessEvent hook: IsTableOwned → true")
     end)
 
-    -- IsBundleOwned → always return true
     pcall(function()
-        local ok = RegisterNativeHook("PFXStoreManager::IsBundleOwned", nil,
-            function(retval, self, bundleID)
-                Log(TAG .. ": [NATIVE] IsBundleOwned → forced true")
-                return true
-            end, "pp>p")
-        if ok then count = count + 1; Log(TAG .. ": Native hook: IsBundleOwned → true") end
+        RegisterPreHook("/Script/PFXVRQuest.PFXStoreManager:IsBundleOwned",
+            function(self, funcPtr, parms)
+                if SetHookReturnBool(funcPtr, parms, true) then return "BLOCK" end
+            end)
+        count = count + 1
+        Log(TAG .. ": ProcessEvent hook: IsBundleOwned → true")
     end)
 
     bypass_active = true
-    Log(TAG .. ": Ownership bypass native hooks installed (" .. count .. " hooks)")
+    Log(TAG .. ": Ownership bypass ProcessEvent hooks installed (" .. count .. " hooks)")
     return true
 end
 
@@ -409,12 +411,25 @@ local base_chunks = nil          -- set: chunkId -> true (embedded in the OBBs)
 local presence    = {}           -- pit -> true/false (cached content-on-disk)
 local remote_seen = {}           -- desc addr -> consecutive ticks seen in Remote
 
+local obb_scan_started = false
 local function scan_obb_chunks()
     if base_chunks then return base_chunks end
-    base_chunks = {}
+    if obb_scan_started then return nil end
+    obb_scan_started = true
+    local chunks = {}
     local names = { "main.com.zenstudios.PFXVRQuest.obb" }
     for i = 1, 9 do names[#names + 1] = "overflow" .. i .. ".com.zenstudios.PFXVRQuest.obb" end
-    for _, n in ipairs(names) do
+    local index = 1
+    local function step()
+        if _G._PRES_GEN ~= MY_GEN then return end
+        if index > #names then
+            base_chunks = chunks
+            local cnt = 0; for _ in pairs(base_chunks) do cnt = cnt + 1 end
+            Log(TAG .. ": OBB scan — " .. cnt .. " embedded chunk(s)")
+            return
+        end
+        local n = names[index]
+        index = index + 1
         local f = io.open(OBB_DIR .. n, "rb")
         if f then
             local sz = f:seek("end")
@@ -426,14 +441,15 @@ local function scan_obb_chunks()
             local tail = f:read(rd) or ""
             f:close()
             for id in tail:gmatch("pakchunk(%d+)%-Android_ASTC") do
-                base_chunks[tonumber(id)] = true
+                chunks[tonumber(id)] = true
             end
         end
+        ExecuteWithDelay(50, step)
     end
-    local cnt = 0; for _ in pairs(base_chunks) do cnt = cnt + 1 end
-    Log(TAG .. ": OBB scan — " .. cnt .. " embedded chunk(s)")
-    return base_chunks
+    ExecuteWithDelay(50, step)
+    return nil
 end
+scan_obb_chunks() -- start the I/O before auto-activation, one OBB per game tick
 
 local function pak_on_disk(pit)
     local f = io.open(OBB_DIR .. "pakchunk" .. (2000 + pit) .. "-Android_ASTC.pak", "rb")
@@ -444,7 +460,9 @@ end
 -- pit -> is this table's content actually on the device?
 local function content_present(pit, refresh)
     if not refresh and presence[pit] ~= nil then return presence[pit] end
-    local ok = scan_obb_chunks()[2000 + pit] == true or pak_on_disk(pit)
+    local chunks = scan_obb_chunks()
+    if not chunks then return false end
+    local ok = chunks[2000 + pit] == true or pak_on_disk(pit)
     presence[pit] = ok
     return ok
 end
@@ -610,39 +628,79 @@ pcall(function() RegisterCommand("pres_fetch", function(idx)
         .. ") — select the table in-game if nothing starts"
 end) end)
 
+local activation_scheduled, activation_started = false, false
 local function activate_preservation()
+    if activation_started then return true end
+    if not base_chunks then
+        if not activation_scheduled then
+            activation_scheduled = true
+            ExecuteWithDelay(500, function()
+                activation_scheduled = false
+                if _G._PRES_GEN == MY_GEN then activate_preservation() end
+            end)
+        end
+        return true
+    end
+    activation_started = true
     Log(TAG .. ": === ACTIVATING PRESERVATION MODE (unlock + presence-aware downloads) ===")
+    local function timed(label, fn)
+        local t0 = os.clock()
+        local result = fn()
+        Log(TAG .. ": activation " .. label .. " " .. string.format("%.2f", (os.clock() - t0) * 1000) .. "ms")
+        return result
+    end
 
-    -- Step 1: Debug unlock flag
-    set_debug_unlock(true)
+    -- Each scan runs on a separate game tick. These reflected searches cannot
+    -- run off-thread, but splitting them avoids one long startup frame.
+    timed("debug unlock", function() set_debug_unlock(true) end)
 
-    -- Step 2: Install ownership hooks
-    install_ownership_hooks()
+    local function install_when_hub_ready()
+        if _G._PRES_GEN ~= MY_GEN then return end
+        local ready = false
+        pcall(function()
+            local wall = FindFirstOf("BP_Hub_TrophyWall_C_C")
+            if wall and is_live(wall) then
+                local slots = wall:Get("TrophySlots")
+                ready = slots and #slots >= 30 or false
+            end
+        end)
+        if not ready then
+            ExecuteWithDelay(5000, install_when_hub_ready)
+            return
+        end
+        timed("ownership hooks", install_ownership_hooks)
+    end
+    ExecuteWithDelay(30000, install_when_hub_ready)
 
-    -- Step 2b: native download fix v2 (presence-aware Remote->Mounted)
-    install_download_pin()
-
-    -- Step 3: Enumerate tables
-    enumerate_tables()
-
-    -- Step 4: Force all tables as base game (load straight from the OBB)
-    force_all_tables_included()
-
-    -- Step 5: Enumerate chunks
-    enumerate_chunks()
-
-    -- Step 6: acquire follows the disk — content missing somewhere means the
-    -- game is ALLOWED to really download; all present means downloads stay off
-    local miss = sync_acquire()
-
-    Log(TAG .. ": === PRESERVATION MODE ACTIVE ===")
-    Log(TAG .. ":   " .. #tables_found .. " tables found (" .. #miss .. " missing content on disk)")
-    Log(TAG .. ":   " .. #chunks_found .. " chunk mappings found")
-    Log(TAG .. ":   bDebugUnlockAllTables = true")
-    Log(TAG .. ":   bShouldAcquireMissingChunksOnLoad = " .. tostring(#miss > 0)
-        .. (#miss > 0 and " (missing tables WILL download for real)" or " (everything on disk, no downloads)"))
-    Log(TAG .. ":   All tables marked IncludedInBaseGame")
-    Log(TAG .. ":   Ownership hooks active")
+    ExecuteWithDelay(50, function()
+        if _G._PRES_GEN ~= MY_GEN then return end
+        timed("enumerate tables", enumerate_tables)
+        ExecuteWithDelay(50, function()
+            if _G._PRES_GEN ~= MY_GEN then return end
+            timed("mark base content", force_all_tables_included)
+            ExecuteWithDelay(50, function()
+                if _G._PRES_GEN ~= MY_GEN then return end
+                timed("enumerate chunks", enumerate_chunks)
+                local miss, index = {}, 1
+                local function scan_presence()
+                    if _G._PRES_GEN ~= MY_GEN then return end
+                    local t = tables_found[index]
+                    if t then
+                        local pit = tonumber(t.pitId) or -1
+                        if pit >= 0 and not content_present(pit, true) then miss[#miss + 1] = t end
+                        index = index + 1
+                        ExecuteWithDelay(20, scan_presence)
+                        return
+                    end
+                    timed("sync acquire", function() set_auto_acquire_chunks(#miss > 0) end)
+                    timed("download pin", install_download_pin)
+                    Log(TAG .. ": === PRESERVATION MODE ACTIVE === " .. #tables_found
+                        .. " tables, " .. #miss .. " missing content, " .. #chunks_found .. " chunk mappings")
+                end
+                ExecuteWithDelay(20, scan_presence)
+            end)
+        end)
+    end)
 
     return true
 end
@@ -824,11 +882,14 @@ _G.PFX_Preservation = {
 -- fallback timer so a successful first pass does not enumerate twice.
 local pres_auto_activated = false
 pcall(function()
-    ExecuteWithDelay(3000, function()
+    -- TableInfo UObjects are still being built around T+30 s; scanning them
+    -- there has coincided with the repeatable startup GameThread fault. Let
+    -- the hub finish streaming before any reflected preservation work.
+    ExecuteWithDelay(20000, function()
         if pres_auto_activated then return end
         Log(TAG .. ": Auto-activating preservation mode...")
-        local ok = pcall(activate_preservation)
-        if ok and #tables_found > 0 then pres_auto_activated = true end
+        local ok, started = pcall(activate_preservation)
+        if ok and started then pres_auto_activated = true end
     end)
 end)
 

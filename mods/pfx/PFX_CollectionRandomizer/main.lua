@@ -345,6 +345,7 @@ local ENTRY_CLASSES = {
 
 local entryPool = {}   -- catID -> { entry UObject, ... }
 local poolReady = false
+local forcePoolRescan = false
 local _poolByIP = nil  -- catID -> ipkey -> { entries }  (lazy; rebuilt from entryPool)
 local _cyclesByIP = {} -- catID -> ipkey -> no-repeat cycle state
 
@@ -403,11 +404,20 @@ local function build_entry_pool(yield_every)
     local seenFlipper = {}
     local processed = 0
 
-    for _, cls in ipairs(ENTRY_CLASSES) do
-            local entries = nil
-            pcall(function() entries = FindAllOf(cls) end)
-            if entries then
-                for _, entry in ipairs(entries) do
+    -- MaxAll already snapshots every collectible after the hub stabilizes.
+    -- Reuse that list; otherwise one subclass-inclusive walk replaces fourteen
+    -- separate full GUObjectArray scans.
+    local entries = nil
+    if not forcePoolRescan then
+        pcall(function()
+            if _G.PFX_Max and _G.PFX_Max.entries then entries = _G.PFX_Max.entries() end
+        end)
+    end
+    forcePoolRescan = false
+    if not entries or #entries == 0 then
+        pcall(function() entries = FindAllOf("PFXCollectibleEntry", true) end)
+    end
+    for _, entry in ipairs(entries or {}) do
                     if is_live(entry) and not is_blacklisted_entry(entry) then
                         pcall(function()
                             local catID = get_category_id(entry)
@@ -486,8 +496,6 @@ local function build_entry_pool(yield_every)
                     end
                     processed = processed + 1
                     if yield_every and processed % yield_every == 0 then coroutine.yield() end
-                end
-            end
     end
 
     poolReady = total > 0
@@ -538,7 +546,7 @@ local function build_entry_pool_async(on_done)
     if on_done then poolBuildWaiters[#poolBuildWaiters + 1] = on_done end
     if poolBuildBusy then return true end
     poolBuildBusy = true
-    local co = coroutine.create(function() return build_entry_pool(2) end)
+    local co = coroutine.create(function() return build_entry_pool(4) end)
     local function step()
         if _G._RAND_GEN ~= MY_GEN then poolBuildBusy = false; return end
         local ok, result = coroutine.resume(co)
@@ -579,29 +587,13 @@ local SLOT_COMPONENT_CLASSES = {
 -- Slot ACTOR classes. Enumerating components alone is NOT enough: FindAllOf
 -- (find_all_instances) lifecycle-filters component instances that live in a
 -- streamed sublevel, so the statue/music/poster pods' AC_CollectibleSlot_C
--- components frequently DON'T come back from the component query even though the
--- pods are fully live and on screen (verified: all 10 BP_Statue_Slot_C actors
--- resolve, but 0 of their components appear under FindAllOf("AC_CollectibleSlot_C")
--- when standing at the gadget station). The ACTORS always resolve, and each
--- exposes its slot as `CollectibleSlotRoot` (AC_CollectibleSlot_C) — so we reach
--- the pods through their actors. THIS is why statues stayed default ("Silver
--- Ball") no matter the SEEN/station fixes: they were never in the work list.
-local SLOT_ACTOR_CLASSES = {
-    "BP_Statue_Slot_C", "BP_Gadget_Slot_C", "BP_Poster_Slot_C",
-    "BP_Music_Slot_C", "BP_FloorAndWall_Slot_C",
-}
-
--- Each of the FindAllOf calls below walks the whole 43k+ GUObjectArray with a
--- per-object name compare in the modloader — expensive. This function is called
--- up to 3× per auto-apply tick (count_registered_slots, scramble_all_slots,
--- maintenance_pass) and by the init/finalize polls, so an uncached rescan was a
--- steady ~12% CPU tax on the game thread = the hub lag. Cache the result for a
--- short window so the repeated callers share ONE scan; the slot set changes only
--- as stations stream in, so a ~1.5s staleness is invisible (is_live re-checks at
--- use). os.clock() is CPU-time but monotonic, fine for throttling.
+-- The exact AC_CollectibleSlot_C query misses some streamed statue pods.
+-- A subclass-inclusive query on PFXCollectibleSlotComponent includes all ten
+-- statue components checked live, with one array walk instead of seven.
+-- Cache briefly so init, scramble and maintenance share the same snapshot.
 local _slots_cache = nil
 local _slots_cache_t = -1
-local SLOTS_CACHE_TTL = 1.5
+local SLOTS_CACHE_TTL = 8
 
 local function collect_live_slots(force)
     local now = os.clock()
@@ -619,26 +611,16 @@ local function collect_live_slots(force)
             out[#out + 1] = slot
         end
     end
-    -- Reach slots through their ACTORS — reliable for the streamed statue/music/
-    -- poster pods the component scan filters out, and it covers gadgets + floor/
-    -- wall too, so the actor pass alone captures the vast majority of slots.
-    for _, cls in ipairs(SLOT_ACTOR_CLASSES) do
-        pcall(function()
-            for _, actor in ipairs(FindAllOf(cls) or {}) do
-                local comp = nil
-                pcall(function() comp = actor:Get("CollectibleSlotRoot") end)
-                add(comp)
-            end
-        end)
-    end
-    -- Only the classes the actor pass does NOT cover: hub-interior (level-stream)
-    -- and any exact-base-class slots. AC_CollectibleSlot_C / _FloorAndWall_C are
-    -- already reached via their actors above, so they're dropped here (each dropped
-    -- class is one fewer full-array scan per rebuild).
-    for _, cls in ipairs({ "AC_CollectibleSlot_Hub_C", "PFXCollectibleSlotComponent" }) do
-        pcall(function()
-            for _, slot in ipairs(FindAllOf(cls) or {}) do add(slot) end
-        end)
+    -- A subclass-inclusive scan finds every streamed collectible slot in one
+    -- GUObjectArray walk. The old actor-by-actor search performed seven walks
+    -- and stalled the game thread for multiple seconds on each init poll.
+    -- Cabinet and player-arm components are managed by separate game logic.
+    local all = FindAllOf("PFXCollectibleSlotComponent", true) or {}
+    for _, slot in ipairs(all) do
+        local n = name_of(slot)
+        if n ~= "CollectibleSlot_Cabinet" and n ~= "CollectibleSlot_Arm" then
+            add(slot)
+        end
     end
     _slots_cache = out
     _slots_cache_t = now
@@ -1504,6 +1486,33 @@ end
 local XARCADE_CLASSES = {"BP_XArcadePromo_C"}
 local xarcadeTotalDestroyed = 0
 
+local function destroy_xarcade_actor(a)
+    if not is_live(a) then return false end
+    pcall(function()
+        local allComps = a:Call("K2_GetComponentsByClass", FindClass("ActorComponent"))
+        if allComps then
+            for _, comp in ipairs(allComps) do
+                pcall(function() comp:Set("bVisible", false) end)
+                pcall(function() comp:Set("CastShadow", false) end)
+                pcall(function() comp:Set("bCastDynamicShadow", false) end)
+                pcall(function() comp:Set("bCastStaticShadow", false) end)
+                pcall(function() comp:Set("bAffectsWorld", false) end)
+                pcall(function() comp:Set("Intensity", 0) end)
+            end
+        end
+    end)
+    local apath = "?"
+    pcall(function() apath = a:GetPathName() end)
+    Log(TAG .. ": [XArcade promo] DESTROYING: " .. apath)
+    pcall(function() a:Call("SetActorHiddenInGame", true) end)
+    pcall(function() a:Call("SetActorEnableCollision", false) end)
+    pcall(function() a:Set("bActorEnableCollision", false) end)
+    pcall(function() a:Call("K2_SetActorLocation", {X=0, Y=0, Z=-50000}, false, false) end)
+    pcall(function() a:Call("K2_DestroyActor") end)
+    xarcadeTotalDestroyed = xarcadeTotalDestroyed + 1
+    return true
+end
+
 local function destroy_xarcade_actors()
     local destroyed = 0
     for _, cls in ipairs(XARCADE_CLASSES) do
@@ -1512,37 +1521,13 @@ local function destroy_xarcade_actors()
             if actors then
                 for _, a in ipairs(actors) do
                     if is_live(a) then
-                        -- Disable shadow casting + lights on all components
-                        pcall(function()
-                            local allComps = a:Call("K2_GetComponentsByClass", FindClass("ActorComponent"))
-                            if allComps then
-                                for _, comp in ipairs(allComps) do
-                                    pcall(function() comp:Set("bVisible", false) end)
-                                    pcall(function() comp:Set("CastShadow", false) end)
-                                    pcall(function() comp:Set("bCastDynamicShadow", false) end)
-                                    pcall(function() comp:Set("bCastStaticShadow", false) end)
-                                    pcall(function() comp:Set("bAffectsWorld", false) end)
-                                    pcall(function() comp:Set("Intensity", 0) end)
-                                end
-                            end
-                        end)
-                        local apath = "?"
-                        pcall(function() apath = a:GetPathName() end)
-                        Log(TAG .. ": [XArcade promo] DESTROYING: " .. apath)
-                        pcall(function() a:Call("SetActorHiddenInGame", true) end)
-                        pcall(function() a:Call("SetActorEnableCollision", false) end)
-                        pcall(function() a:Set("bActorEnableCollision", false) end)
-                        -- Move it far underground to hide any remnant shadows
-                        pcall(function() a:Call("K2_SetActorLocation", {X=0, Y=0, Z=-50000}, false, false) end)
-                        pcall(function() a:Call("K2_DestroyActor") end)
-                        destroyed = destroyed + 1
+                        if destroy_xarcade_actor(a) then destroyed = destroyed + 1 end
                     end
                 end
             end
         end)
     end
     if destroyed > 0 then
-        xarcadeTotalDestroyed = xarcadeTotalDestroyed + destroyed
         Log(TAG .. ": Destroyed " .. destroyed .. " XArcade promo actor(s) (total=" .. xarcadeTotalDestroyed .. ")")
     end
 
@@ -1595,8 +1580,20 @@ local function destroy_xarcade_actors()
 end
 
 -- Repeating timer: keep checking for late-streamed XArcade actors for 90s after init
-local xarcadeCheckCount = 0
-local MAX_XARCADE_CHECKS = 15  -- 15 checks * 6s = 90s
+-- Promo removal does not depend on the randomizer's slot-settle gate. That
+-- gate can stay pending for the whole session, leaving the ads untouched.
+pcall(function()
+    NotifyOnNewObject("BP_XArcadePromo_C", function(actor)
+        ExecuteWithDelay(1000, function()
+            if _G._RAND_GEN == MY_GEN then pcall(destroy_xarcade_actor, actor) end
+        end)
+    end)
+end)
+for _, delay in ipairs({30000, 60000}) do
+    ExecuteWithDelay(delay, function()
+        if _G._RAND_GEN == MY_GEN then pcall(destroy_xarcade_actors) end
+    end)
+end
 
 -- ============================================================================
 -- INIT: Poll every 3s until slots stabilize (v34: wait for FULL hub load)
@@ -1631,15 +1628,16 @@ LoopAsync(3000, function()
         return true
     end
 
-    -- PRIMARY GATE: the game's own readiness signal. Do NOTHING until the boot flow
-    -- reports the player + tables are initialized. Fall back to slot-stability only if
-    -- the signal never arrives (hook missed) after ~90s, so we never hang forever.
-    if not tablesReady and pollCount < 30 then
+    -- The event may fire before this mod registers its hook. Wait through the
+    -- first 20 seconds, then use settled hub slots and collectible assets as
+    -- the readiness proof instead of stalling for 90 seconds.
+    if not tablesReady and pollCount < 7 then
         if pollCount % 4 == 0 then
             Log(TAG .. ": waiting for OnTablesDataLoaded (player/tables init)... poll " .. pollCount)
         end
         return false
     end
+    if not hub_active() then stableStreak = 0; return false end
 
     local slotCount = count_registered_slots()
     if slotCount < MIN_SLOTS then
@@ -1655,13 +1653,15 @@ LoopAsync(3000, function()
     -- So we must NOT build the pool while entries are still loading; here we only count
     -- them (cheap, no deref of their fields) to detect when streaming has stopped, and
     -- build the pool ONCE below, after the counts have held steady.
-    local function raw_n(cls) local a = FindAllOf(cls); return a and #a or 0 end
-    local poolTotal = raw_n("PFXCollectibleEntry_BallSkin")
-                    + raw_n("PFXCollectibleEntry_BallTrail")
-                    + raw_n("PFXCollectibleEntry_FlipperArm")
-                    + raw_n("PFXCollectibleEntry_Gadget")
-                    + raw_n("PFXCollectibleEntry_Statue")
-                    + raw_n("PFXCollectibleEntry_Poster")
+    local shared = nil
+    pcall(function()
+        if _G.PFX_Max and _G.PFX_Max.entries then shared = _G.PFX_Max.entries() end
+    end)
+    local poolTotal = shared and #shared or 0
+    if poolTotal == 0 and (tablesReady or pollCount >= 15) then
+        local raw = FindAllOf("PFXCollectibleEntry", true)
+        poolTotal = raw and #raw or 0
+    end
     if poolTotal == 0 then
         stableStreak = 0
         Log(TAG .. ": Poll #" .. pollCount .. " — slots=" .. slotCount .. " but no entries yet, waiting")
@@ -1676,9 +1676,13 @@ LoopAsync(3000, function()
     end
     prevSlots, prevRestores, prevPool = slotCount, hookCallCount, poolTotal
 
-    if stableStreak < STABLE_POLLS then
+    -- MaxAll exports its entry snapshot only after its own hub and slot
+    -- stability gate. Two additional slot checks are enough in that case;
+    -- keep the full four checks when we have to discover entries ourselves.
+    local requiredPolls = shared and #shared > 0 and 2 or STABLE_POLLS
+    if stableStreak < requiredPolls then
         Log(TAG .. string.format(": Poll #%d — settling (slots=%d restores=%d pool=%d) stable %d/%d",
-            pollCount, slotCount, hookCallCount, poolTotal, stableStreak, STABLE_POLLS))
+            pollCount, slotCount, hookCallCount, poolTotal, stableStreak, requiredPolls))
         return false
     end
 
@@ -1692,16 +1696,6 @@ LoopAsync(3000, function()
         -- Begin only after the asynchronous pool is complete.
         ExecuteWithDelay(1500, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_all_slots) end end)
         ExecuteWithDelay(5000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(scramble_table_cosmetics) end end)
-        ExecuteWithDelay(8000, function() if _G._RAND_GEN==MY_GEN and hub_active() then pcall(destroy_xarcade_actors) end end)
-
-        LoopAsync(6000, function()
-            if _G._RAND_GEN ~= MY_GEN then return true end
-            if not hub_active() then return true end
-            xarcadeCheckCount = xarcadeCheckCount + 1
-            if xarcadeCheckCount > MAX_XARCADE_CHECKS then return true end
-            pcall(destroy_xarcade_actors)
-            return false
-        end)
     end)
 
     return true
@@ -1832,10 +1826,8 @@ LoopAsync(8000, function()
     -- build_entry_pool reflects on entries (GetEntryID/GetClassName/Get) and takes an
     -- UNCATCHABLE SIGSEGV on half-streamed ones, so rebuild only once the raw entry
     -- count holds steady across two ticks. Raw counts are FindAllOf-#-only (no reflection).
-    local function raw_n(cls) local a = FindAllOf(cls); return a and #a or 0 end
-    local er = raw_n("PFXCollectibleEntry_BallSkin") + raw_n("PFXCollectibleEntry_BallTrail")
-             + raw_n("PFXCollectibleEntry_FlipperArm") + raw_n("PFXCollectibleEntry_Gadget")
-             + raw_n("PFXCollectibleEntry_Statue") + raw_n("PFXCollectibleEntry_Poster")
+    local raw = FindAllOf("PFXCollectibleEntry", true)
+    local er = raw and #raw or 0
     if er ~= lastEntryRaw then                 -- entries mid-stream: wait a tick, retry
         lastEntryRaw = er; idleStreak = 0; autoSkip = 0
         return false
@@ -1844,6 +1836,7 @@ LoopAsync(8000, function()
 
     idleStreak = 0; autoSkip = 0
     lastCab, lastSlots = nc, ns
+    forcePoolRescan = true
     build_entry_pool_async(function()
         -- Randomize only after the rebuilt pool is complete.
         local newSwaps = 0

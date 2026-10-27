@@ -80,7 +80,8 @@ local state = {
     -- Championship batch state (v19)
     champ_total = 0,       -- total matches needing progress
     champ_set = 0,         -- matches set so far
-    champ_done = false,    -- true when all 220 maxed
+    champ_done = false,    -- true only when every match has save progress
+    champ_attempted = false,
     benefits_set = 0,      -- benefits maxed
     errors = {},
 }
@@ -221,6 +222,23 @@ local function find_live(...)
     return nil
 end
 
+local _hub_wall_cache, _hub_wall_retry_after = nil, 0
+pcall(function()
+    NotifyOnNewObject("BP_Hub_TrophyWall_C_C", function(obj)
+        if obj and is_live(obj) then _hub_wall_cache = obj end
+    end)
+end)
+local function find_hub_wall()
+    if _hub_wall_cache and is_live(_hub_wall_cache) then return _hub_wall_cache end
+    _hub_wall_cache = nil
+    if os.time() < _hub_wall_retry_after then return nil end
+    _hub_wall_retry_after = os.time() + 10
+    local wall = nil
+    pcall(function() wall = FindFirstOf("BP_Hub_TrophyWall_C_C") end)
+    if wall and is_live(wall) then _hub_wall_cache = wall end
+    return _hub_wall_cache
+end
+
 -- ============================================================================
 -- CONSTANTS — dynamic table ID discovery
 -- ============================================================================
@@ -297,6 +315,7 @@ local ENTRY_CLASSES = {
 -- ============================================================================
 -- GAME READINESS CHECK
 -- ============================================================================
+local _ballskin_entries_cache = nil
 local function is_game_ready()
     local pm = find_live("BP_PerkManager_C", "PFXPerkManager")
     local sm = find_live("BP_SaveManager_C", "PFXSaveManager")
@@ -307,8 +326,11 @@ local function is_game_ready()
     pcall(function() profile = sm:Get("m_profile") end)
     if not profile then return false, "profile nil" end
 
-    local entries = nil
-    pcall(function() entries = FindAllOf("PFXCollectibleEntry_BallSkin") end)
+    local entries = _ballskin_entries_cache
+    if not entries or #entries == 0 then
+        pcall(function() entries = FindAllOf("PFXCollectibleEntry_BallSkin") end)
+        if entries and #entries > 0 then _ballskin_entries_cache = entries end
+    end
     if not entries or #entries == 0 then return false, "no entry UObjects yet" end
 
     local masteryCount = 0
@@ -342,9 +364,11 @@ end
 -- ============================================================================
 local holoToPhysical = {}  -- holo entry name (string) → physical entry (UObject)
 local trophyMapReady = false
+local _trophy_entry_cache = nil
 
 local function build_trophy_map()
-    local entries = FindAllOf("PFXCollectibleEntry_Trophie")
+    local entries = _trophy_entry_cache
+    if not entries then entries = FindAllOf("PFXCollectibleEntry_Trophie") end
     if not entries then return false end
 
     local byNum = { phys = {}, holo = {} }
@@ -598,9 +622,17 @@ local perf = {
     watchdog_ms_max = 0,
 }
 
+local _play_table_cache, _play_table_retry_after = nil, 0
 local function in_table_gameplay()
-    local pt = nil
-    pcall(function() pt = FindFirstOf("GFO_PlayTable_C") end)
+    local pt = _play_table_cache
+    if not pt or not is_live(pt) then
+        pt = nil
+        if os.time() >= _play_table_retry_after then
+            pcall(function() pt = FindFirstOf("GFO_PlayTable_C") end)
+            _play_table_cache = pt
+            _play_table_retry_after = os.time() + 5
+        end
+    end
     if not pt or not is_live(pt) then return false end
 
     local paused = false
@@ -620,25 +652,34 @@ end
 local function start_trophy_sweep()
     if trophySweepStarted then return end
     trophySweepStarted = true
-    Log(TAG .. ": Starting background trophy sweep (data-only, every 8s, hub-only)")
+    Log(TAG .. ": Starting incremental trophy sweep (data-only, hub-only)")
 
-    LoopAsync(8000, function()
+    local sweep_wall, sweep_cursor, sweep_retry_after = nil, 1, 0
+    LoopAsync(500, function()
         if _G._MAXALL_GEN ~= MY_GEN then return true end
-        if in_table_gameplay() then
-            return false
-        end
-
         local t0 = os.clock()
         if not trophyMapReady then return false end  -- keep waiting
 
         local fixed = 0
         pcall(function()
-            local tw = FindFirstOf("BP_Hub_TrophyWall_C_C")
+            local tw = sweep_wall
+            if not tw or not is_live(tw) then
+                if os.time() < sweep_retry_after then return end
+                tw = FindFirstOf("BP_Hub_TrophyWall_C_C")
+                sweep_wall = tw
+                sweep_cursor = 1
+                sweep_retry_after = os.time() + 5
+            end
             if not tw then return end  -- not in hub, skip
             local slots = tw:Get("TrophySlots")
             if not slots then return end
 
-            for i = 1, #slots do
+            local slot_count = #slots
+            if slot_count == 0 then return end
+            for _ = 1, math.min(5, slot_count) do
+                local i = sweep_cursor
+                if i > slot_count then i = 1 end
+                sweep_cursor = (i % slot_count) + 1
                 pcall(function()
                     local slot = slots[i]
                     if not slot or not is_live(slot) then return end
@@ -663,6 +704,7 @@ local function start_trophy_sweep()
         perf.sweep_runs = perf.sweep_runs + 1
         perf.sweep_ms_total = perf.sweep_ms_total + dt
         if dt > perf.sweep_ms_max then perf.sweep_ms_max = dt end
+        if dt > 100 then Log(TAG .. ": slow trophy sweep " .. string.format("%.2f", dt) .. "ms") end
 
         if fixed > 0 then
             state.trophy_sweep_fixes = state.trophy_sweep_fixes + fixed
@@ -686,11 +728,13 @@ local RESPAWN_SETTLE_SECONDS = 8
 -- Cached trophy wall — FindFirstOf walks the whole 43k+ GUObjectArray; the
 -- watchdog called it EVERY tick (every 350ms in the hub). The wall is a long-lived
 -- hub actor, so cache it and only re-scan when the cached one dies.
-local _tw_cache = nil
+local _tw_cache, _tw_retry_after = nil, 0
 local function get_trophy_wall()
     if _tw_cache and is_live(_tw_cache) then return _tw_cache end
     _tw_cache = nil
+    if os.time() < _tw_retry_after then return nil end
     pcall(function() local w = FindFirstOf("BP_Hub_TrophyWall_C_C"); if w and is_live(w) then _tw_cache = w end end)
+    _tw_retry_after = os.time() + 5
     return _tw_cache
 end
 
@@ -832,19 +876,19 @@ local WD_SLOW_MS = 500     -- three slots per tick; full wall checked in about 5
 local function watchdog_tick()
     if _G._MAXALL_GEN ~= MY_GEN then return end   -- superseded by reload -> stop
     local nextMs = WD_SLOW_MS
-    if not in_table_gameplay() then
-        local t0 = os.clock()
-        local healed, respawn = heal_trophy_visibility_once()
-        local dt = (os.clock() - t0) * 1000.0
-        perf.watchdog_runs = perf.watchdog_runs + 1
-        perf.watchdog_ms_total = perf.watchdog_ms_total + dt
-        if dt > perf.watchdog_ms_max then perf.watchdog_ms_max = dt end
-        -- backlog remaining? MAX_RESPAWN_PER_TICK caps each tick, so a hit budget
-        -- means more to do -> keep ticking fast until it drains.
-        if respawn >= MAX_RESPAWN_PER_TICK then
-            nextMs = WD_FAST_MS
-            Log(TAG .. ": Trophy heal burst respawned=" .. respawn .. " dt_ms=" .. string.format("%.2f", dt))
-        end
+    -- A cached wall is safe to inspect even while a table is active. Calling
+    -- FindFirstOf(GFO_PlayTable) to decide whether to skip cost 350+ ms every
+    -- five seconds in the hub; the bounded wall work costs only a few ms.
+    local t0 = os.clock()
+    local healed, respawn = heal_trophy_visibility_once()
+    local dt = (os.clock() - t0) * 1000.0
+    perf.watchdog_runs = perf.watchdog_runs + 1
+    perf.watchdog_ms_total = perf.watchdog_ms_total + dt
+    if dt > perf.watchdog_ms_max then perf.watchdog_ms_max = dt end
+    if dt > 100 then Log(TAG .. ": slow trophy watchdog " .. string.format("%.2f", dt) .. "ms") end
+    if respawn >= MAX_RESPAWN_PER_TICK then
+        nextMs = WD_FAST_MS
+        Log(TAG .. ": Trophy heal burst respawned=" .. respawn .. " dt_ms=" .. string.format("%.2f", dt))
     end
     ExecuteWithDelay(nextMs, watchdog_tick)
 end
@@ -966,46 +1010,74 @@ end)
 -- PHASE 1: UNLOCK ALL COLLECTIBLE ENTRIES
 -- ============================================================================
 local save_profile
+local _all_entry_objects_cache = nil
+local function all_entry_objects()
+    if _all_entry_objects_cache then return _all_entry_objects_cache end
+    -- Include every PFXCollectibleEntry subclass in one GUObjectArray walk.
+    -- Both unlock and brand-new passes reuse this snapshot, while each use
+    -- still validates that the individual object remains live.
+    local entries = FindAllOf("PFXCollectibleEntry", true)
+    if entries and #entries > 0 then
+        _all_entry_objects_cache = entries
+        local trophies = {}
+        for _, entry in ipairs(entries) do
+            pcall(function()
+                if entry:GetClass():GetName() == "PFXCollectibleEntry_Trophie" then
+                    trophies[#trophies + 1] = entry
+                end
+            end)
+        end
+        _trophy_entry_cache = trophies
+        Log(TAG .. ": collectible cache: " .. #entries .. " entries across all subclasses")
+    end
+    return entries or {}
+end
 local function unlock_all_entries()
     local cm = find_live("BP_CollectiblesManager_C", "PFXCollectiblesManager")
     local ok_count, fail_count, cm_count = 0, 0, 0
-    local classIndex, entries, entryIndex = 1, nil, 1
+    local entries, entryIndex = nil, 1
     local function tick()
         if _G._MAXALL_GEN ~= MY_GEN then return end
         if not entries then
-            if classIndex > #ENTRY_CLASSES then
-                state.entries_unlocked = ok_count
-                state.entries_unlock_fail = fail_count
-                state.entries_cm_unlock = cm_count
-                Log(TAG .. ": Entries: " .. ok_count .. " unlocked, " .. fail_count .. " fail, " .. cm_count .. " CM")
-                pcall(save_profile)
-                return
-            end
-            pcall(function() entries = FindAllOf(ENTRY_CLASSES[classIndex]) end)
+            pcall(function() entries = all_entry_objects() end)
             entries = entries or {}
-            entryIndex = 1
         end
-        -- Leave several frames between native calls. Even a single
-        -- SetUnlocked averaged about 10 ms in the captured 15-second profile.
+        if entryIndex > #entries then
+            state.entries_unlocked = ok_count
+            state.entries_unlock_fail = fail_count
+            state.entries_cm_unlock = cm_count
+            Log(TAG .. ": Entries: " .. ok_count .. " unlocked, " .. fail_count .. " fail, " .. cm_count .. " CM")
+            pcall(save_profile)
+            return
+        end
+        -- Only mutate entries that are still locked. ProcessEvent setters can
+        -- take several milliseconds; most entries need no write on later runs.
         local entry = entries[entryIndex]
+        local changed = false
         if entry then
             if is_live(entry) then
                 local ud = nil
                 pcall(function() ud = entry:Get("UnlockData") end)
                 if ud then
-                    local ok = pcall(function() entry:Call("SetUnlocked", true) end)
-                    if ok then ok_count = ok_count + 1 else fail_count = fail_count + 1 end
+                    local unlocked = false
+                    local checked = pcall(function() unlocked = entry:Call("IsUnlocked") == true end)
+                    if not checked or not unlocked then
+                        local ok = pcall(function() entry:Call("SetUnlocked", true) end)
+                        if ok then changed = true else fail_count = fail_count + 1 end
+                    end
+                    if checked and unlocked or changed then ok_count = ok_count + 1 end
                 else
                     fail_count = fail_count + 1
                 end
                 if cm then cm_count = cm_count + 1 end
             end
             entryIndex = entryIndex + 1
-        else
-            entries = nil
-            classIndex = classIndex + 1
+            if (entryIndex - 1) % 50 == 0 then
+                pcall(save_profile)
+                Log(TAG .. ": Entries checkpoint " .. (entryIndex - 1) .. "/" .. #entries)
+            end
         end
-        ExecuteWithDelay(250, tick)
+        ExecuteWithDelay(changed and 250 or 50, tick)
     end
     ExecuteWithDelay(250, tick)
 end
@@ -1020,7 +1092,9 @@ local function max_perks()
     -- Try native cheat first (covers ALL tables + ALL perk types correctly)
     local cheat_ok = false
     pcall(function()
-        local cm = find_live("PFXCheatManager")
+        -- The class is absent in release builds. One indexed lookup is enough;
+        -- find_live's full FindAllOf fallback scanned every UObject again.
+        local cm = FindFirstOf("PFXCheatManager")
         if cm then
             cm:Call("PFXDebug_TablePerkMaxAll")
             cheat_ok = true
@@ -1029,16 +1103,56 @@ local function max_perks()
     end)
 
     -- Fallback: manual loop — perkType 0-8 (type 0 was previously missed!)
-    local ok_count, fail_count = 0, 0
-    for _, tableID in ipairs(TABLE_IDS()) do
-        for perkType = 0, 8 do          -- was 1,8 — type 0 is valid and was SKIPPED
-            local ok = pcall(function() pm:Call("SetPerkLevelOnTable", tableID, perkType, 10, true) end)
-            if ok then ok_count = ok_count + 1 else fail_count = fail_count + 1 end
+    local table_ids = {}
+    local pres = _G.PFX_Preservation
+    if pres and pres.get_tables then
+        local ok, tables = pcall(pres.get_tables)
+        if ok and tables then
+            local seen = {}
+            for _, entry in ipairs(tables) do
+                local id = tonumber(entry.pitId)
+                if id and id > 0 and not seen[id] then
+                    seen[id] = true
+                    table_ids[#table_ids + 1] = id
+                end
+            end
+            table.sort(table_ids)
         end
     end
-    state.perks = ok_count
-    state.perks_fail = fail_count
-    Log(TAG .. ": Perks: " .. ok_count .. " ok, " .. fail_count .. " fail (cheat=" .. tostring(cheat_ok) .. ")")
+    if #table_ids == 0 then table_ids = TABLE_IDS() end
+    local table_index, perk_type = 1, 0
+    local ok_count, fail_count = 0, 0
+    local function step()
+        if _G._MAXALL_GEN ~= MY_GEN then return end
+        if not is_live(pm) then
+            add_error("PerkManager lost while applying perks")
+            return
+        end
+        -- Four native calls per tick keep the original 0..8 coverage while
+        -- avoiding the measured ~770 ms single-frame stall.
+        for _ = 1, 4 do
+            if table_index > #table_ids then break end
+            local table_id = table_ids[table_index]
+            local current_type = perk_type
+            local ok = pcall(function()
+                pm:Call("SetPerkLevelOnTable", table_id, current_type, 10, true)
+            end)
+            if ok then ok_count = ok_count + 1 else fail_count = fail_count + 1 end
+            perk_type = perk_type + 1
+            if perk_type > 8 then
+                perk_type = 0
+                table_index = table_index + 1
+            end
+        end
+        state.perks, state.perks_fail = ok_count, fail_count
+        if table_index <= #table_ids then
+            ExecuteWithDelay(50, step)
+        else
+            pcall(save_profile)
+            Log(TAG .. ": Perks: " .. ok_count .. " ok, " .. fail_count .. " fail (cheat=" .. tostring(cheat_ok) .. ")")
+        end
+    end
+    ExecuteWithDelay(50, step)
 end
 
 -- ============================================================================
@@ -1223,22 +1337,22 @@ local _brandnew_active, _brandnew_done = false, false
 local function clear_brandnew()
     if _brandnew_active or _brandnew_done then return end
     _brandnew_active = true
-    local bn_count, classIndex, entries, entryIndex = 0, 1, nil, 1
+    local bn_count, entries, entryIndex = 0, nil, 1
     local function tick()
         if _G._MAXALL_GEN ~= MY_GEN then return end
         if not entries then
-            if classIndex > #ENTRY_CLASSES then
-                _brandnew_active, _brandnew_done = false, true
-                state.brandnew_cleared = bn_count
-                Log(TAG .. ": BrandNew cleared: " .. bn_count)
-                pcall(save_profile)
-                return
-            end
-            pcall(function() entries = FindAllOf(ENTRY_CLASSES[classIndex]) end)
+            pcall(function() entries = all_entry_objects() end)
             entries = entries or {}
-            entryIndex = 1
+        end
+        if entryIndex > #entries then
+            _brandnew_active, _brandnew_done = false, true
+            state.brandnew_cleared = bn_count
+            Log(TAG .. ": BrandNew cleared: " .. bn_count)
+            pcall(save_profile)
+            return
         end
         local entry = entries[entryIndex]
+        local changed = false
         if entry then
             if is_live(entry) then
                 -- Both assets must exist before the native setter dereferences them.
@@ -1246,15 +1360,20 @@ local function clear_brandnew()
                 pcall(function() ud = entry:Get("UnlockData") end)
                 pcall(function() cd = entry:Get("CategoryData") end)
                 if ud and cd then
-                    pcall(function() entry:Call("SetBrandNewUnlock", false); bn_count = bn_count + 1 end)
+                    local is_new = false
+                    local checked = pcall(function() is_new = entry:Call("IsBrandNewUnlock") == true end)
+                    if not checked or is_new then
+                        pcall(function() entry:Call("SetBrandNewUnlock", false); bn_count = bn_count + 1; changed = true end)
+                    end
                 end
             end
             entryIndex = entryIndex + 1
-        else
-            entries = nil
-            classIndex = classIndex + 1
+            if (entryIndex - 1) % 50 == 0 then
+                pcall(save_profile)
+                Log(TAG .. ": BrandNew checkpoint " .. (entryIndex - 1) .. "/" .. #entries)
+            end
         end
-        ExecuteWithDelay(250, tick)
+        ExecuteWithDelay(changed and 250 or 50, tick)
     end
     ExecuteWithDelay(250, tick)
 end
@@ -1265,41 +1384,38 @@ end
 local function mark_trophies_seen()
     local am = find_live("BP_AchievementsManager_C", "PFXAchievementsManager")
     if not am then Log(TAG .. ": AchievementsManager not found"); return false end
-    -- AchievementID is FPFXAchievementId enum (1-byte), not int32.
-    -- Passing int32 causes param out-of-bounds. Use Set on each trophy directly.
-    local count, fail = 0, 0
-    local trophies = nil
-    pcall(function() trophies = FindAllOf("PFXTrophyActor") end)
-    if trophies then
-        for _, t in ipairs(trophies) do
-            pcall(function()
-                if t:IsValid() then
-                    t:Set("bHasBeenSeen", true)
-                    count = count + 1
-                end
+    -- The 1.10 SDK has no PFXTrophyActor class or bHasBeenSeen field. Resolve
+    -- the game's achievement ID from each collectible and use its native API.
+    -- Live test: id 30 changed HasTrophyBeenSeen from false to true.
+    local entries = _trophy_entry_cache or FindAllOf("PFXCollectibleEntry_Trophie") or {}
+    local seen_ids, seen_count, changed, failed = {}, 0, 0, 0
+    for _, entry in ipairs(entries) do
+        if is_live(entry) then
+            local ok, id = pcall(function()
+                return am:Call("GetAchievementIdByCollectibleEntry", entry)
             end)
-        end
-    end
-    -- Fallback: try via achievements data array if trophies not found
-    if count == 0 then
-        pcall(function()
-            local data = am:Get("AchievementsData")
-            if data then
-                for i = 1, #data do
-                    pcall(function()
-                        local entry = data[i]
-                        if entry then
-                            entry:Set("bHasBeenSeen", true)
-                            count = count + 1
-                        end
+            if ok and type(id) == "number" and id >= 0 and not seen_ids[id] then
+                seen_ids[id] = true
+                local read_ok, already = pcall(function()
+                    return am:Call("HasTrophyBeenSeen", id)
+                end)
+                if read_ok and already == true then
+                    seen_count = seen_count + 1
+                else
+                    local write_ok = pcall(function()
+                        am:Call("SetTrophyBeenSeen", id, true)
                     end)
+                    if write_ok then seen_count = seen_count + 1; changed = changed + 1
+                    else failed = failed + 1 end
                 end
             end
-        end)
+        end
     end
-    state.trophy_seen = count
-    Log(TAG .. ": TrophySeen: " .. count)
-    return count > 0
+    state.trophy_seen = seen_count
+    Log(TAG .. ": TrophySeen: " .. seen_count .. " achievement IDs (" .. changed
+        .. " newly marked, " .. failed .. " failed)")
+    if changed > 0 then pcall(save_profile) end
+    return seen_count > 0
 end
 
 -- ============================================================================
@@ -1359,6 +1475,7 @@ local function run_championship_batch()
     -- TMap key is FGameplayTag (struct with FName TagName).
     -- lKey.TagName returns the FName as a plain Lua string via fname_to_string.
     local leagueProgressByTag = {}
+    local savedMatchByTag = {}
     local lpCount = 0
     leagueProgressMap:ForEach(function(lKey, lVal)
         pcall(function()
@@ -1367,6 +1484,11 @@ local function run_championship_batch()
                 leagueProgressByTag[tagName] = lVal
                 lpCount = lpCount + 1
             end
+            local existing = lVal.MatchProgress
+            if existing then existing:ForEach(function(mKey, _)
+                local matchTag = mKey.TagName
+                if matchTag then savedMatchByTag[matchTag] = true end
+            end) end
         end)
     end)
     Log(TAG .. ": Batch: " .. lpCount .. " league save entries indexed")
@@ -1375,6 +1497,7 @@ local function run_championship_batch()
     local added_matches = 0
     local fail_matches  = 0
     local no_lp_count   = 0  -- matches whose league had no save entry
+    local add_unavailable = false
 
     for _, league in ipairs(leagues) do
         if not is_live(league) then goto next_league end
@@ -1418,7 +1541,12 @@ local function run_championship_batch()
                 if not matchID then goto next_match end
                 total_matches = total_matches + 1
 
-                if lVal then
+                local matchTag = nil
+                pcall(function() matchTag = matchID.TagName end)
+                if matchTag and savedMatchByTag[matchTag] then
+                    -- Already present. The final sweep updates its value; Add
+                    -- would create a duplicate and attempt needless allocation.
+                elseif lVal and not add_unavailable then
                     -- Direct TMap write: {Score=int64, progress=int32}
                     -- TMap::Add grows via UE allocator when needed (empty TMap supported).
                 local ok, added = pcall(function()
@@ -1428,8 +1556,18 @@ local function run_championship_batch()
                         end
                     return false
                     end)
-                if ok and added then added_matches = added_matches + 1
-                else fail_matches = fail_matches + 1 end
+                if ok and added then
+                    added_matches = added_matches + 1
+                    if matchTag then savedMatchByTag[matchTag] = true end
+                else
+                    fail_matches = fail_matches + 1
+                    -- Empty maps require UE allocation. Once the first grow
+                    -- fails, the other missing entries cannot succeed in this
+                    -- process either; avoid repeating the expensive attempt.
+                    add_unavailable = true
+                end
+                elseif lVal then
+                    fail_matches = fail_matches + 1
                 else
                     no_lp_count = no_lp_count + 1
                 end
@@ -1460,7 +1598,8 @@ local function run_championship_batch()
 
     state.champ_set   = added_matches
     state.champ_total = #leagues
-    state.champ_done  = true
+    state.champ_attempted = true
+    state.champ_done  = (fail_matches == 0 and no_lp_count == 0)
     Log(TAG .. ": Championship batch: " .. total_matches .. " matches found, "
         .. added_matches .. " added, " .. fail_matches .. " failed, "
         .. no_lp_count .. " no-save-entry, " .. #leagues .. " leagues")
@@ -1492,8 +1631,10 @@ local function run_maxall()
 
     -- Keep each expensive phase on a separate game-thread tick. Running the
     -- entire sequence in this poll produced a measured 1.97 s frame stall.
+    -- The trophy actors are not ready here. Phase B marks them after the wall
+    -- stabilizes; scanning all UObject instances at both points cost ~1 second.
     local phases = {unlock_all_entries, max_perks, max_save_data,
-                    mark_trophies_seen, build_trophy_map, save_profile}
+                    build_trophy_map, save_profile}
     for i, phase in ipairs(phases) do
         ExecuteWithDelay((i - 1) * 500, function()
             if _G._MAXALL_GEN ~= MY_GEN then return end
@@ -1547,9 +1688,13 @@ local trophyVerifyDone = false
 local allDone = false
 local pollCount = 0
 local main_poll_handle = nil
+local first_reflection_at = os.time() + 20
 
 main_poll_handle = LoopAsync(5000, function()
     if _G._MAXALL_GEN ~= MY_GEN then return true end
+    -- Startup races native UObject construction for roughly the first 15 s
+    -- after mods load. Do no reflected reads until the hub has settled.
+    if os.time() < first_reflection_at then return false end
     if pollCount < 10 or (pollCount % 6 == 0) then
         Log(TAG .. ": DIAG: LoopAsync tick #" .. pollCount .. " — initDone=" .. tostring(initDone) .. " allDone=" .. tostring(allDone))
     end
@@ -1569,33 +1714,31 @@ main_poll_handle = LoopAsync(5000, function()
 
     -- Phase A: Run MaxAll once when game is ready
     if not initDone then
-        local ready, reason = is_game_ready()
-        Log(TAG .. ": Poll #" .. pollCount .. " — " .. reason)
-        if ready then
-            -- Entry assets may be loaded while hub actors are still streaming.
-            -- Mutating every entry at that point can invalidate objects that the
-            -- game's startup code is still using. Wait for a complete wall and
-            -- a stable registered-slot count before changing profile data.
-            local tw = nil
-            pcall(function() tw = FindFirstOf("BP_Hub_TrophyWall_C_C") end)
-            local wallCount = 0
-            if tw and is_live(tw) then
-                pcall(function() local slots = tw:Get("TrophySlots"); wallCount = slots and #slots or 0 end)
-            end
-            local slotCount = count_registered_slots()
-            if wallCount >= 30 and slotCount >= 100 and slotCount == previousSlotCount then
-                initialReadyPolls = initialReadyPolls + 1
-            else
-                initialReadyPolls = 0
-            end
-            previousSlotCount = slotCount
-            if initialReadyPolls >= 2 then
+        -- The save profile is still being assembled during the first hub
+        -- frames. Probe the wall and slot registry before dereferencing it.
+        local tw = nil
+        pcall(function() tw = find_hub_wall() end)
+        local wallCount = 0
+        if tw and is_live(tw) then
+            pcall(function() local slots = tw:Get("TrophySlots"); wallCount = slots and #slots or 0 end)
+        end
+        local slotCount = count_registered_slots()
+        if wallCount >= 30 and slotCount >= 100 and slotCount == previousSlotCount then
+            initialReadyPolls = initialReadyPolls + 1
+        else
+            initialReadyPolls = 0
+        end
+        previousSlotCount = slotCount
+        if initialReadyPolls >= 2 then
+            local ready, reason = is_game_ready()
+            Log(TAG .. ": Poll #" .. pollCount .. " — " .. reason)
+            if ready then
                 initDone = true
                 pcall(run_maxall)
-            else
-                Log(TAG .. ": waiting for stable hub wall=" .. wallCount
-                    .. " slots=" .. slotCount .. " stable=" .. initialReadyPolls .. "/2")
             end
+        else
+            Log(TAG .. ": waiting for stable hub wall=" .. wallCount
+                .. " slots=" .. slotCount .. " stable=" .. initialReadyPolls .. "/2")
         end
         return false
     end
@@ -1610,7 +1753,7 @@ main_poll_handle = LoopAsync(5000, function()
 
         -- Also wait for trophy wall to be spawned
         local tw = nil
-        pcall(function() tw = FindFirstOf("BP_Hub_TrophyWall_C_C") end)
+        pcall(function() tw = find_hub_wall() end)
         if not tw or not is_live(tw) then
             Log(TAG .. ": Poll #" .. pollCount .. " — waiting for TrophyWall (slots=" .. slotCount .. ")")
             return false
@@ -1758,7 +1901,7 @@ main_poll_handle = LoopAsync(5000, function()
     end
 
     -- Phase D: Championship batch (runs after trophy verify when game is fully loaded)
-    if not state.champ_done then
+    if not state.champ_attempted then
         Log(TAG .. ": Phase D: running championship batch (direct TMap write + rehash)")
         pcall(run_championship_batch)
         pcall(save_profile)
@@ -1888,6 +2031,7 @@ _G.PFX_Max = {
     fix_trophies = fix_all_trophies,
     run          = run_maxall,
     max_perks    = max_perks,
+    entries      = function() return _all_entry_objects_cache end,
 }
 Log(TAG .. ": PFX_Max global exported")
 
