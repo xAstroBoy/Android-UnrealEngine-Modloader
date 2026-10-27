@@ -614,18 +614,35 @@ pcall(function() RegisterCommand("pres_dl_missing", function()
 end) end)
 
 pcall(function() RegisterCommand("pres_fetch", function(idx)
-    idx = tonumber(idx) or 0
-    if idx < 0 or idx >= #tables_found then return TAG .. ": invalid index" end
-    local t = tables_found[idx + 1]
+    idx = tonumber(idx)
+    if not idx then return TAG .. ": pass a table index or PitID" end
+    if #tables_found == 0 then enumerate_tables() end
+    local t = (idx >= 0 and idx < #tables_found) and tables_found[idx + 1] or nil
+    if not t then
+        for _, candidate in ipairs(tables_found) do
+            if tonumber(candidate.pitId) == idx then t = candidate; break end
+        end
+    end
+    if not t then return TAG .. ": table index/PitID not found: " .. idx end
     local pit = tonumber(t.pitId) or -1
     if content_present(pit, true) then return TAG .. ": " .. t.name .. " content already on disk" end
-    set_auto_acquire_chunks(true)
-    local ok = pcall(function()
-        local lib = StaticFindObject("/Script/PinballFX_VR.PFXUIFunctionLibrary")
-        if lib then lib:Call("RequestTable", pit) end
+    if not set_auto_acquire_chunks(true) then
+        return TAG .. ": cannot request table " .. pit .. ": AssetManager unavailable"
+    end
+    -- The loader exposes GetCDO explicitly; normal object lookup filters out
+    -- class default objects. Static Blueprint functions execute on the CDO.
+    local ok, result = pcall(function()
+        local lib = GetCDO("PFXUIFunctionLibrary")
+        if not lib or lib:GetName() ~= "Default__PFXUIFunctionLibrary" then
+            error("PFXUIFunctionLibrary default object unavailable")
+        end
+        return lib:Call("RequestTable", pit)
     end)
-    return TAG .. ": acquire ON + RequestTable(" .. pit .. ") sent (ok=" .. tostring(ok)
-        .. ") — select the table in-game if nothing starts"
+    if not ok then
+        return TAG .. ": RequestTable(" .. pit .. ") failed: " .. tostring(result)
+    end
+    return TAG .. ": RequestTable(" .. pit .. ") invoked; waiting for pakchunk"
+        .. tostring(2000 + pit) .. " on disk (not yet downloaded)"
 end) end)
 
 local activation_scheduled, activation_started = false, false
@@ -687,7 +704,14 @@ local function activate_preservation()
                     local t = tables_found[index]
                     if t then
                         local pit = tonumber(t.pitId) or -1
-                        if pit >= 0 and not content_present(pit, true) then miss[#miss + 1] = t end
+                        if pit >= 0 and not content_present(pit, true) then
+                            miss[#miss + 1] = t
+                            -- A missing DLC pak cannot be loaded as base content.
+                            -- Restore its original metadata so the game's real
+                            -- acquire path can request it instead of showing a
+                            -- playable table with no assets behind it.
+                            pcall(function() t.info:Set("IncludedInBaseGame", t.included) end)
+                        end
                         index = index + 1
                         ExecuteWithDelay(20, scan_presence)
                         return
