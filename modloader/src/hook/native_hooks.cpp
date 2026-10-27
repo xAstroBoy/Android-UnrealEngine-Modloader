@@ -20,6 +20,7 @@
 #include "modloader/logger.h"
 #include "modloader/lua_ue4ss_globals.h"
 #include "modloader/reflection_walker.h"
+#include "modloader/safe_call.h"
 #include <dobby.h>
 #include <dlfcn.h>
 #include <cmath>
@@ -63,6 +64,51 @@ thread_local volatile int g_in_hook_install = 0;
 thread_local sigjmp_buf g_hook_install_jmp;
 
 namespace native_hooks {
+
+namespace {
+void null_blr_x8_stub() {}
+std::atomic<uint64_t> null_blr_x8_hits{0};
+std::mutex null_blr_x8_mutex;
+std::unordered_map<uintptr_t, bool> null_blr_x8_sites;
+
+void null_blr_x8_callback(void*, DobbyRegisterContext* ctx) {
+    if (ARCH_DREG(ctx, 8) != 0) return;
+    // A null virtual call has no result. Return a deterministic false/null
+    // value to the caller; leaving X0 as the original `this` pointer made
+    // downstream branches treat the skipped call as a successful operation.
+    ARCH_DREG(ctx, 0) = 0;
+    ARCH_DREG(ctx, 8) = reinterpret_cast<uintptr_t>(&null_blr_x8_stub);
+    const auto n = null_blr_x8_hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n <= 4 || n % 256 == 0)
+        logger::log_warn("NBLR", "Null BLR X8 target bypassed; call site continues (hit %llu)",
+                         static_cast<unsigned long long>(n));
+}
+}
+
+bool install_null_blr_x8_guard(uintptr_t site, const char* name) {
+#if defined(__aarch64__)
+    if (!site || (site & 3) || !safe_call::probe_read(reinterpret_cast<void*>(site), 4))
+        return false;
+    uint32_t insn = 0;
+    std::memcpy(&insn, reinterpret_cast<void*>(site), sizeof(insn));
+    if (insn != 0xD63F0100) {
+        logger::log_warn("NBLR", "%s: expected BLR X8 at %p, got %08x",
+                         name ? name : "?", reinterpret_cast<void*>(site), insn);
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(null_blr_x8_mutex);
+    if (null_blr_x8_sites.count(site)) return true;
+    if (DobbyInstrument(reinterpret_cast<void*>(site), null_blr_x8_callback) != RT_SUCCESS)
+        return false;
+    null_blr_x8_sites.emplace(site, true);
+    logger::log_info("NBLR", "%s: guarded BLR X8 at %p", name ? name : "null-vcall",
+                     reinterpret_cast<void*>(site));
+    return true;
+#else
+    (void)site; (void)name;
+    return false;
+#endif
+}
 
 // Circuit-breaker thresholds for the safe-call guard (see HookRecord::tripped).
 // A handful of recoveries is a transient; dozens per second is a permanently

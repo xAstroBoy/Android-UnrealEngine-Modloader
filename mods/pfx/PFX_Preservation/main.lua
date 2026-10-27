@@ -118,9 +118,22 @@ local function set_debug_unlock(val)
         ExecuteWithDelay(5000, function() set_debug_unlock(val) end)
         return false
     end
-    pcall(function() sm:Set("bDebugUnlockAllTables", val) end)
-    Log(TAG .. ": bDebugUnlockAllTables = " .. tostring(val))
-    return true
+    local ok, applied = pcall(function()
+        local cls = sm:GetClass():GetName()
+        local prop = FindUProperty(cls, "bDebugUnlockAllTables")
+        if not prop or prop.type ~= "bool" or prop.element_size ~= 1
+            or prop.offset < 0 or prop.offset > 4096 then return false end
+        sm:Set("bDebugUnlockAllTables", val)
+        local addr = PtrToInt(sm:GetAddress()) + prop.offset + prop.bool_byte_offset
+        local desired = val and 1 or 0
+        -- Verify the reflected write. A native-byte fallback also works on
+        -- older loader builds whose bool mask was incorrectly reported as 0.
+        if MemReadU8(addr) ~= desired and not MemWriteU8(addr, desired) then return false end
+        return MemReadU8(addr) == desired
+    end)
+    Log(TAG .. ": bDebugUnlockAllTables = " .. tostring(val)
+        .. " verified=" .. tostring(ok and applied))
+    return ok and applied or false
 end
 
 -- ============================================================================
@@ -138,41 +151,23 @@ local function set_auto_acquire_chunks(val)
 end
 
 -- ============================================================================
--- 3. OWNERSHIP BYPASS — reflected ProcessEvent hooks
+-- 3. VALIDATE THE LIVE OWNERSHIP FUNCTION
 -- ============================================================================
 local function install_ownership_hooks()
-    if bypass_active then
-        Log(TAG .. ": Hooks already installed")
-        return true
+    local sm = get_store_manager()
+    if not sm then return false end
+    local cls = sm:GetClass():GetName()
+    local fn = FindUFunction(cls, "IsTableOwned")
+    if not fn then
+        Log(TAG .. ": IsTableOwned not present on live " .. cls)
+        return false
     end
-
-    local count = 0
-
-    -- The old native fallback address points into a different function in PFX
-    -- 1.10. Its AOB fails to resolve, and installing it caused a repeatable
-    -- GameThread null-vtable crash. Intercept the reflected UFunctions instead;
-    -- the debug unlock flag and IncludedInBaseGame still cover native paths.
-    pcall(function()
-        RegisterPreHook("/Script/PFXVRQuest.PFXStoreManager:IsTableOwned",
-            function(self, funcPtr, parms)
-                if SetHookReturnBool(funcPtr, parms, true) then return "BLOCK" end
-            end)
-        count = count + 1
-        Log(TAG .. ": ProcessEvent hook: IsTableOwned → true")
-    end)
-
-    pcall(function()
-        RegisterPreHook("/Script/PFXVRQuest.PFXStoreManager:IsBundleOwned",
-            function(self, funcPtr, parms)
-                if SetHookReturnBool(funcPtr, parms, true) then return "BLOCK" end
-            end)
-        count = count + 1
-        Log(TAG .. ": ProcessEvent hook: IsBundleOwned → true")
-    end)
-
-    bypass_active = true
-    Log(TAG .. ": Ownership bypass ProcessEvent hooks installed (" .. count .. " hooks)")
-    return true
+    bypass_active = set_debug_unlock(true)
+    Log(TAG .. ": live ownership function " .. cls .. ":" .. fn.name
+        .. " params=" .. tostring(fn.parms_size)
+        .. " return=" .. tostring(fn.return_offset)
+        .. " debugUnlock=" .. tostring(bypass_active))
+    return bypass_active
 end
 
 -- ============================================================================
@@ -687,7 +682,9 @@ local function activate_preservation()
         end
         timed("ownership hooks", install_ownership_hooks)
     end
-    ExecuteWithDelay(30000, install_when_hub_ready)
+    -- The hub is normally live a few seconds after table discovery. Waiting
+    -- 30 seconds left ownership hooks inactive for the entire first session.
+    ExecuteWithDelay(7000, install_when_hub_ready)
 
     ExecuteWithDelay(50, function()
         if _G._PRES_GEN ~= MY_GEN then return end
@@ -834,16 +831,26 @@ pcall(function() RegisterCommand("pres_check_owned", function(idx)
     if not sm then return TAG .. ": no StoreManager" end
 
     local owned = false
+    local probe = _G._PRES_TABLE_PROBE
+    if probe then pcall(function() MemWriteU64(probe, 0) end) end
     pcall(function() owned = sm:Call("IsTableOwned", t.info) end)
+    local native_hit = 0
+    if probe then pcall(function() native_hit = MemReadU64(probe) end) end
 
     local included = false
     pcall(function() included = t.info:Get("IncludedInBaseGame") end)
 
     local disabled = false
     pcall(function() disabled = t.info:Call("IsPlayDisabled") end)
+    local debug_unlock = false
+    pcall(function() debug_unlock = sm:Get("bDebugUnlockAllTables") end)
+    local debug_byte = -1
+    pcall(function() debug_byte = MemReadU8(PtrToInt(sm:GetAddress()) + 0xE0) end)
 
-    return string.format("%s: [%d] %s — owned=%s included=%s disabled=%s",
-        TAG, idx, t.name, tostring(owned), tostring(included), tostring(disabled))
+    return string.format("%s: [%d] %s — owned=%s included=%s disabled=%s nativeHit=%s peHits=%s peWrite=%s debug=%s byteE0=%s storeClass=%s",
+        TAG, idx, t.name, tostring(owned), tostring(included), tostring(disabled),
+        tostring(native_hit ~= 0), tostring(_G._PRES_PE_HITS or 0),
+        tostring(_G._PRES_PE_LAST_OK), tostring(debug_unlock), tostring(debug_byte), sm:GetClass():GetName())
 end) end)
 
 -- Dump full table info for one table

@@ -515,6 +515,47 @@ namespace lua_bindings
         if (!cls) return sol::nil;
         return lua_uobject::wrap_or_nil(lua, reinterpret_cast<ue::UObject*>(cls)); });
 
+        // Resolve an actual reflected function from the loaded UClass rather
+        // than guessing an RVA. The caller can invoke it on a live object with
+        // obj:Call(name, ...); expose addresses only for validated diagnostics.
+        lua.set_function("FindUFunction", [](sol::this_state ts,
+            const std::string &raw_class, const std::string &func_name) -> sol::object
+        {
+            sol::state_view lua(ts);
+            auto *rc = rebuilder::rebuild(normalize_class_name(raw_class));
+            auto *rf = rc ? rc->find_function(func_name) : nullptr;
+            if (!rf || !rf->raw || !ue::is_mapped_ptr(rf->raw)) return sol::nil;
+            void *native = ue::ufunc_get_func_ptr(rf->raw);
+            sol::table out = lua.create_table();
+            out["class"] = rc->name;
+            out["name"] = rf->name;
+            out["ufunction"] = sol::lightuserdata_value(rf->raw);
+            out["native"] = sol::lightuserdata_value(
+                native && ue::is_mapped_ptr(native) ? native : nullptr);
+            out["flags"] = rf->flags;
+            out["parms_size"] = rf->parms_size;
+            out["return_offset"] = rf->return_offset;
+            return sol::make_object(lua, out);
+        });
+
+        lua.set_function("FindUProperty", [](sol::this_state ts,
+            const std::string &raw_class, const std::string &prop_name) -> sol::object
+        {
+            sol::state_view lua(ts);
+            auto *rc = rebuilder::rebuild(normalize_class_name(raw_class));
+            auto *rp = rc ? rc->find_property(prop_name) : nullptr;
+            if (!rp || !rp->raw || !ue::is_mapped_ptr(rp->raw)) return sol::nil;
+            sol::table out = lua.create_table();
+            out["class"] = rc->name;
+            out["name"] = rp->name;
+            out["offset"] = rp->offset;
+            out["element_size"] = rp->element_size;
+            out["bool_byte_offset"] = rp->bool_byte_offset_extra;
+            out["bool_mask"] = rp->bool_byte_mask;
+            out["type"] = rp->type_name;
+            return sol::make_object(lua, out);
+        });
+
         lua.set_function("FindObject", [](sol::this_state ts, const std::string &name) -> sol::object
                          {
         sol::state_view lua(ts);
@@ -2107,6 +2148,23 @@ namespace lua_bindings
 
         return native_hooks::install_at(addr, hook_name, pre_cb, post_cb, hook_key_from_env(te, hook_name)); });
 
+        // ── RegisterNativeReturnU64 — pure-C++ return override ─────────────
+        // Useful for hot native predicates: the post callback never enters Lua
+        // from a ROM/worker thread. Re-registration uses the normal per-mod key.
+        lua.set_function("RegisterNativeReturnU64",
+            [](sol::this_environment te, void *addr, const std::string &name, uint64_t value) -> bool
+        {
+            if (!addr) return false;
+            native_hooks::NativePostCallback post =
+                [value](native_hooks::NativeCallContext& ctx) { ctx.ret_x0 = value; };
+            bool ok = native_hooks::install_at(addr, name, nullptr, post,
+                                               hook_key_from_env(te, name)) != 0;
+            logger::log_info("LUA", "RegisterNativeReturnU64 '%s' @%p = %llu : %s",
+                             name.c_str(), addr, (unsigned long long)value,
+                             ok ? "OK" : "FAIL");
+            return ok;
+        });
+
         // ── RegisterNativeArgFilter — a PURE-C++ hook (no Lua callback) ──────
         // On every call to `addr`, read a u32 field at (argN + field_off); if it
         // equals match_value, zero `clear_size` bytes at (argN + clear_off). The
@@ -2204,6 +2262,11 @@ namespace lua_bindings
         // Sig: InstallCrashGuard(addr, "name") -> bool
         lua.set_function("InstallCrashGuard", [](void* addr, const std::string& name) -> bool {
             return native_hooks::install_safe_call_guard(addr, name.c_str()) != 0;
+        });
+
+        lua.set_function("InstallNullBLRX8Guard", [](void* site, const std::string& name) -> bool {
+            return native_hooks::install_null_blr_x8_guard(
+                reinterpret_cast<uintptr_t>(site), name.c_str());
         });
 
         // ── InstallCutVillagerFix — make the CUT GANADO VILLAGERS spawn ─────

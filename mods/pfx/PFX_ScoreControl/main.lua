@@ -319,11 +319,17 @@ local function mode()
 end
 
 unharden()
-install()
-LoopAsync(1500, function()
-  if _G._SCTL_GEN ~= MY_GEN then return true end
-  unharden(); install(); refresh_captures()
-  return false
+-- Installing capture trampolines while the ROM preview and hub objects are
+-- being constructed raced startup on this build. Arm them after the initial
+-- hub load; subsequent polls only read the already-installed native slots.
+ExecuteWithDelay(15000, function()
+  if _G._SCTL_GEN ~= MY_GEN then return end
+  install()
+  LoopAsync(1500, function()
+    if _G._SCTL_GEN ~= MY_GEN then return true end
+    unharden(); install(); refresh_captures()
+    return false
+  end)
 end)
 
 -- ── Public API (menu / other mods) ──────────────────────────────────────────

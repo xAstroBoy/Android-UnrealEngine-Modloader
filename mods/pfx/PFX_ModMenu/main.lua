@@ -551,7 +551,7 @@ end
 -- Always clears and rebuilds — handles widget lifecycle correctly.
 -- Uses name_to_idx (string-keyed) for reliable dispatch.
 -- ============================================================================
-local build_generation = 0
+local build_generation = {}
 local function build_mod_panel_on(w)
     if not is_live(w) then
         Log(TAG .. ": build: settings widget not live")
@@ -590,19 +590,18 @@ local function build_mod_panel_on(w)
         return false
     end
 
-    -- Clear old state BEFORE creating new widgets
-    for k in pairs(name_to_idx)    do name_to_idx[k]    = nil end
-    for k in pairs(action_buttons) do action_buttons[k] = nil end
-    for k in pairs(syncing_guard)  do syncing_guard[k]  = nil end
-
-    pcall(function() llc:Call("ClearChildren") end)
-
     local pc = nil
     pcall(function() pc = FindFirstOf("BP_PlayerController_C") end)
     if not pc then
         Log(TAG .. ": build: no player controller found")
         return false
     end
+
+    -- Every Settings instance has its own delayed build. A global generation
+    -- canceled the first five instances and left the visible MODS tab empty.
+    build_generation[wname] = (build_generation[wname] or 0) + 1
+    local this_build = build_generation[wname]
+    pcall(function() llc:Call("ClearChildren") end)
 
     local registered = 0
 
@@ -632,11 +631,9 @@ local function build_mod_panel_on(w)
 
     -- Build a few widgets per frame. Creating the whole panel in one tick
     -- stalls VR rendering and can exhaust transient widget memory.
-    build_generation = build_generation + 1
-    local this_build = build_generation
     for idx = 1, #ACTIONS do
       ExecuteInGameThreadWithDelay(math.floor((idx - 1) / 4) * 16, function()
-        if this_build ~= build_generation or not is_live(llc) then return end
+        if this_build ~= build_generation[wname] or not is_live(llc) then return end
         local a = ACTIONS[idx]
         if not a then goto continue end
 
@@ -743,13 +740,34 @@ local function build_mod_panel_on(w)
     end
 
     ExecuteInGameThreadWithDelay(math.ceil(#ACTIONS / 4) * 16 + 16, function()
-        if this_build ~= build_generation or not is_live(llc) then return end
+        if this_build ~= build_generation[wname] or not is_live(llc) then return end
         local final = 0
         pcall(function() final = llc:Call("GetChildrenCount") end)
         Log(TAG .. ": build: done on " .. wname .. " — " .. final .. " children, " .. registered .. " registered")
         pcall(function() w:Call("ResetScroll") end)
     end)
     return true
+end
+
+local function build_all_panels()
+    local all = nil
+    pcall(function() all = FindAllOf("WBP_WristMenuSettings_C") end)
+    local n = 0
+    for _, settings in ipairs(all or {}) do
+        if is_live(settings) then
+            local target = settings
+            -- Spacing prevents six complete widget trees being constructed in
+            -- the same frame and keeps the VR game thread responsive.
+            ExecuteInGameThreadWithDelay(n * 120, function()
+                if is_live(target) then
+                    local ok, err = pcall(build_mod_panel_on, target)
+                    if not ok then Log(TAG .. ": build failed: " .. tostring(err)) end
+                end
+            end)
+            n = n + 1
+        end
+    end
+    return n
 end
 
 -- ============================================================================
@@ -809,11 +827,7 @@ local ok4, err4 = pcall(function()
             if nm == "WBP_Button_Legal" then
                 ExecuteInGameThreadWithDelay(80, function()
                     pcall(rename_legal_button_all)
-                    local all = nil
-                    pcall(function() all = FindAllOf("WBP_WristMenuSettings_C") end)
-                    for _, settings in ipairs(all or {}) do
-                        if is_live(settings) then pcall(function() build_mod_panel_on(settings) end) end
-                    end
+                     build_all_panels()
                 end)
                 return
             end
@@ -952,17 +966,13 @@ end)
 
 pcall(function()
     RegisterCommand("modmenu_rebuild", function()
-        for k in pairs(name_to_idx)    do name_to_idx[k]    = nil end
-        for k in pairs(action_buttons) do action_buttons[k] = nil end
-        local all = nil; pcall(function() all = FindAllOf("WBP_WristMenuSettings_C") end)
-        local n = 0
-        if all then
-            for _, w in ipairs(all) do
-                if is_live(w) and build_mod_panel_on(w) then n = n + 1 end
-            end
-        end
-        return n > 0 and (TAG .. ": rebuilt on " .. n .. " instance(s)")
-            or TAG .. ": open Settings -> MODS tab first"
+        -- Bridge commands run outside the game-thread callback. Never create
+        -- or clear UMG widgets here; doing so raced the delayed Lua builders.
+        ExecuteInGameThreadWithDelay(0, function()
+            local n = build_all_panels()
+            Log(TAG .. ": bridge rebuild queued on " .. n .. " instance(s)")
+        end)
+        return TAG .. ": rebuild queued on game thread"
     end)
 end)
 

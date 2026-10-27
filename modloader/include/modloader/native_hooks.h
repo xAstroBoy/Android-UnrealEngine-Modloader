@@ -115,6 +115,11 @@ void add_em3f_mesh_path_fix(uint32_t key, int32_t comparison_index);
 // a per-function hook, and a per-frame source fix (byte patch / DobbyInstrument,
 // as install_laser_sight_fix does) still beats recovering the same fault 60x/sec.
 HookId install_safe_call_guard(void* addr, const char* name);
+
+// Instrument one AArch64 BLR X8 site. If its target is null, call an inert
+// stub and continue the enclosing function; valid virtual calls are untouched.
+// The caller must validate the surrounding build-specific instructions.
+bool install_null_blr_x8_guard(uintptr_t site, const char* name);
 // Cut villager ganados (em ids 6/7/8/0xA/0xB/0xD/0x33/0x37): they share em10.das
 // with id 9 but have no ArmEmCallProlog case, so EmInitFunc was left STALE and
 // cEmMgr::construct ran the previous enemy's init over ganado data => crash.

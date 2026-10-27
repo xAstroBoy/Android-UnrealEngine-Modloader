@@ -63,6 +63,10 @@ namespace rebuilder
             return false;
         const uint8_t *base = reinterpret_cast<const uint8_t *>(obj);
         uint8_t byte_val = base[offset + bool_byte_offset_extra];
+        // Native bools have no bitfield mask in some UE5 builds. A zero mask
+        // means the byte itself holds 0/1, not that the value is always false.
+        if (bool_byte_mask == 0 && element_size == 1)
+            return byte_val != 0;
         return (byte_val & bool_byte_mask) != 0;
     }
 
@@ -71,6 +75,11 @@ namespace rebuilder
         if (!obj)
             return;
         uint8_t *base = reinterpret_cast<uint8_t *>(obj);
+        if (bool_byte_mask == 0 && element_size == 1)
+        {
+            base[offset + bool_byte_offset_extra] = value ? 1 : 0;
+            return;
+        }
         if (value)
         {
             base[offset + bool_byte_offset_extra] |= bool_byte_mask;

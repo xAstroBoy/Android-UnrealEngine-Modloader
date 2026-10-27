@@ -35,6 +35,50 @@ local function base()
   local b = YUP.GetLibBase()
   return (type(b) == "number") and b or PtrToInt(b)
 end
+-- Repeated startup tombstones (same libUnreal.so build) end at 0x442D8C4:
+-- an indirect virtual call through a null slot. Guard its containing function
+-- at 0x442D518 so a bad transient object cannot terminate the GameThread.
+-- Check the prologue before installing: other game builds must not hook this RVA.
+pcall(function()
+  local entry = base() + 0x442D518
+  if (MemReadU64(entry) & 0xFFFFFFFF) == 0xD10683FF
+     and (MemReadU64(entry + 4) & 0xFFFFFFFF) == 0xA9147BFD then
+    Log(TAG .. ": startup null-vcall guard = "
+      .. tostring(InstallCrashGuard(IntToPtr(entry), "pfx_startup_vcall")))
+    local site = base() + 0x442D8C4
+    if (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
+      Log(TAG .. ": startup null-vcall source fix = "
+        .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_startup_vcall_x8")))
+    else
+      Log(TAG .. ": startup null-vcall source fix skipped (call site changed)")
+    end
+  else
+    Log(TAG .. ": startup null-vcall guard skipped (binary signature changed)")
+  end
+end)
+-- The same build can also reach a null virtual slot while evaluating a menu
+-- widget. Tombstone #26: GameThread LR 0x476C554, BLR X8 at 0x476C550.
+-- Verify both the slot load and branch before guarding this call site.
+pcall(function()
+  local site = base() + 0x476C550
+  if (MemReadU64(site - 4) & 0xFFFFFFFF) == 0xF9410908
+     and (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
+    Log(TAG .. ": menu null-vcall source fix = "
+      .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_menu_vcall_x8")))
+  else
+    Log(TAG .. ": menu null-vcall source fix skipped (call site changed)")
+  end
+end)
+pcall(function()
+  local site = base() + 0x476C748
+  if (MemReadU64(site - 4) & 0xFFFFFFFF) == 0xF942E908
+     and (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
+    Log(TAG .. ": menu state null-vcall source fix = "
+      .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_menu_state_vcall_x8")))
+  else
+    Log(TAG .. ": menu state null-vcall source fix skipped (call site changed)")
+  end
+end)
 -- Game heap floor. Was 0x7000000000, but the heap base VARIES per launch (ASLR +
 -- memory pressure): this session it landed at 0x6F.. (verified: ball array/holders/
 -- structs in 0x6f21e04000-0x6f27215000). A 0x70 floor made each_ball() reject every
@@ -90,22 +134,32 @@ local OFF = {
 }
 
 -- ── S (board) + M (manager) capture via native hooks ─────────────────────────
+_G._CORE_S = _G._CORE_S or 0
+_G._CORE_M = _G._CORE_M or 0
+local function capture_slots()
+  if _G._CORE_CAPTURE_SLOT then return _G._CORE_CAPTURE_SLOT end
+  local p; pcall(function() p = CallNativeBySymbol("malloc", "pp", 16) end)
+  if not p then return nil end
+  local raw = ((type(p) == "number") and p or PtrToInt(p)) & 0x00FFFFFFFFFFFFFF
+  if not MemWriteU64(raw, 0) or not MemWriteU64(raw + 8, 0) then return nil end
+  _G._CORE_CAPTURE_SLOT = raw
+  return raw
+end
 local function install()
   if _G._CORE_SHOOK == MY_GEN then return end
-  local ok = false
+  local slot = capture_slots()
+  if not slot then Log(TAG .. ": S/M capture slot allocation failed"); return end
+  local ok_s, ok_m = false, false
   pcall(function()
-    ok = RegisterNativeHookAt(IntToPtr(base() + OFF.GETBALL), "core_getS",
-      function(x0) _G._CORE_S = PtrToInt(x0) end, nil)
+    ok_s = RegisterNativeCapture(IntToPtr(base() + OFF.GETBALL), "core_getS",
+      0, IntToPtr(slot), 0x6000000000, 0x8000000000)
   end)
   pcall(function()
-    RegisterNativeHookAt(IntToPtr(base() + OFF.BALLSIM), "core_getM",
-      function(x0)
-        local m = PtrToInt(x0)
-        if MemReadU64(m + 8) == (_G._CORE_S or 0) then _G._CORE_M = m end
-      end, nil)
+    ok_m = RegisterNativeCapture(IntToPtr(base() + OFF.BALLSIM), "core_getM",
+      0, IntToPtr(slot + 8), 0x6000000000, 0x8000000000)
   end)
-  if ok then _G._CORE_SHOOK = MY_GEN end
-  Log(TAG .. ": S/M capture hooks = " .. tostring(ok))
+  if ok_s and ok_m then _G._CORE_SHOOK = MY_GEN end
+  Log(TAG .. ": S/M pure-C++ capture hooks = " .. tostring(ok_s and ok_m))
 end
 
 local function valid_S(s)
@@ -119,16 +173,28 @@ end
 -- and *(M+8) always points at the CURRENT board, so when the fast-path S fails its
 -- vtable check, re-derive from M+8, validate it, and re-seed the fast path.
 local function get_S()
-  local s = _G._CORE_S or 0
+  local slot = _G._CORE_CAPTURE_SLOT
+  local s = slot and MemReadU64(slot) or 0
   if valid_S(s) then return s end
-  local m = _G._CORE_M or 0
+  s = _G._CORE_S or 0
+  if valid_S(s) then return s end
+  local m = slot and MemReadU64(slot + 8) or 0
   if m ~= 0 then
     local s2 = 0; pcall(function() s2 = MemReadU64(m + 8) end)
     if valid_S(s2) then _G._CORE_S = s2; return s2 end
   end
   return 0
 end
-local function get_M() return _G._CORE_M or 0 end
+local function get_M()
+  local slot = _G._CORE_CAPTURE_SLOT
+  local m = slot and MemReadU64(slot + 8) or 0
+  local s = get_S()
+  if m ~= 0 and s ~= 0 and MemReadU64(m + 8) == s then
+    _G._CORE_M = m
+    return m
+  end
+  return 0
+end
 
 -- iterate the real in-array balls: fn(index, ball_struct, holder)
 local function each_ball(fn)
