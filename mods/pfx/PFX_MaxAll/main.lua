@@ -680,7 +680,8 @@ end
 -- Cap the EXPENSIVE actor respawns per tick so a full-wall respawn storm can't
 -- stall the main thread (was up to ~700ms). Leftover broken slots heal on the next
 -- ticks — a few seconds to clear a backlog, then it settles to cheap checks.
-local MAX_RESPAWN_PER_TICK = 2
+local MAX_RESPAWN_PER_TICK = 1
+local RESPAWN_SETTLE_SECONDS = 8
 
 -- Cached trophy wall — FindFirstOf walks the whole 43k+ GUObjectArray; the
 -- watchdog called it EVERY tick (every 350ms in the hub). The wall is a long-lived
@@ -700,6 +701,9 @@ end
 -- Call()s/writes per slot. That turns the steady watchdog from ~17ms/tick (a dropped
 -- frame every 350ms) into a light validity sweep. Cleared on reload (fresh table).
 local _slot_healed = {}
+local _slot_respawn_retry_after = {}
+local _watchdog_slot_cursor = 1
+local WATCHDOG_SLOTS_PER_TICK = 3
 
 local function heal_trophy_visibility_once()
     if not trophyMapReady then return 0, 0 end
@@ -712,7 +716,12 @@ local function heal_trophy_visibility_once()
         local slots = tw:Get("TrophySlots")
         if not slots then return end
 
-        for i = 1, #slots do
+        local slot_count = #slots
+        if slot_count == 0 then return end
+        for _ = 1, math.min(WATCHDOG_SLOTS_PER_TICK, slot_count) do
+            local i = _watchdog_slot_cursor
+            if i > slot_count then i = 1 end
+            _watchdog_slot_cursor = (i % slot_count) + 1
             pcall(function()
                 local slot = slots[i]
                 if not slot or not is_live(slot) then return end
@@ -752,9 +761,12 @@ local function heal_trophy_visibility_once()
                 local sa = nil
                 pcall(function() sa = csr:Get("SpawnedActor") end)
                 if not sa or not is_live(sa) then
-                    -- expensive: rate-limited so a full-wall storm can't stall a tick
-                    if entry and is_live(entry) and respawn < MAX_RESPAWN_PER_TICK then
+                    -- SetupWithCollectibleEntry spawns asynchronously. Wait for it
+                    -- before retrying, or each watchdog tick starts another spawn.
+                    if entry and is_live(entry) and respawn < MAX_RESPAWN_PER_TICK
+                        and os.time() >= (_slot_respawn_retry_after[hkey] or 0) then
                         pcall(function() csr:Call("SetupWithCollectibleEntry", entry) end)
+                        _slot_respawn_retry_after[hkey] = os.time() + RESPAWN_SETTLE_SECONDS
                         respawn = respawn + 1
                     end
                     return
@@ -764,9 +776,11 @@ local function heal_trophy_visibility_once()
                 local cls = ""
                 pcall(function() cls = sa:GetClass():GetName() end)
                 if cls ~= "" and cls:match("Holo") and entry and is_live(entry) then
-                    if respawn < MAX_RESPAWN_PER_TICK then   -- expensive: rate-limited
+                    if respawn < MAX_RESPAWN_PER_TICK
+                        and os.time() >= (_slot_respawn_retry_after[hkey] or 0) then
                         pcall(function() csr:Call("DestroyPreviousCollectible") end)
                         pcall(function() csr:Call("SetupWithCollectibleEntry", entry) end)
+                        _slot_respawn_retry_after[hkey] = os.time() + RESPAWN_SETTLE_SECONDS
                         respawn = respawn + 1
                     end
                     return
@@ -785,6 +799,7 @@ local function heal_trophy_visibility_once()
                 -- Physical, visible, collidable → mark healed so subsequent ticks
                 -- skip the re-apply (only a cheap SpawnedActor validity check).
                 _slot_healed[hkey] = true
+                _slot_respawn_retry_after[hkey] = nil
                 healed = healed + 1
             end)
         end
@@ -812,8 +827,8 @@ end
 -- healed (no respawns needed), drop to a slow maintenance tick so it costs ~nothing
 -- and never causes a walking-in-the-hub spike. Self-reschedules via ExecuteWithDelay
 -- so the interval can change between ticks (LoopAsync can't).
-local WD_FAST_MS = 350     -- interval while healing a backlog (small hitch, quick)
-local WD_SLOW_MS = 3000    -- maintenance interval once everything is physical
+local WD_FAST_MS = 1000    -- one async respawn per tick while healing a backlog
+local WD_SLOW_MS = 500     -- three slots per tick; full wall checked in about 5s
 local function watchdog_tick()
     if _G._MAXALL_GEN ~= MY_GEN then return end   -- superseded by reload -> stop
     local nextMs = WD_SLOW_MS
@@ -1131,43 +1146,74 @@ local function max_benefits()
     pcall(function() bl = cd:Get("BenefitList") end)
     if not bl then Log(TAG .. ": No BenefitList"); return end
 
-    local total_added = 0
-    for i, benefit in ipairs(bl) do
-        Log(TAG .. ": Benefits: item " .. i .. "/" .. #bl)
-        if not is_live(benefit) then goto next_benefit end
+    local index, remaining, total_added = 1, nil, 0
+    local selecting, selected, cleared = false, 0, false
+    local function step()
+        if _G._MAXALL_GEN ~= MY_GEN then return end
+        -- ChampionshipData can be rebuilt while the profile loads. Never keep
+        -- its array wrapper across delayed game-thread callbacks.
+        if not is_live(chm) then return end
+        local live_cd, live_bl
+        local got_list = pcall(function()
+            live_cd = chm:Get("ChampionshipData")
+            if live_cd then live_bl = live_cd:Get("BenefitList") end
+        end)
+        if not got_list or not live_bl then return end
+        local count = #live_bl
 
-        -- Get current count
-        local current = 0
-        pcall(function() current = chm:Call("GetBenefitAmount", benefit) end)
-        if type(current) ~= "number" then current = 0 end
-
-        -- Add difference to reach 99
-        local toAdd = 99 - math.floor(current)
-        if toAdd <= 0 then goto next_benefit end
-
-        for j = 1, toAdd do
-            if j == 1 or j % 20 == 0 then Log(TAG .. ": Benefits: item " .. i .. " add " .. j .. "/" .. toAdd) end
-            pcall(function() chm:Call("AddBenefit", benefit, false) end)
+        if not selecting and index > count then
+            selecting, index = true, 1
+            Log(TAG .. ": Benefits: selecting " .. count .. " types")
         end
-        total_added = total_added + toAdd
-        ::next_benefit::
-    end
-
-    -- Force-select all benefits so they show as active in UI
-    local selected = 0
-    pcall(function() chm:Call("ClearSelectedBenefits") end)
-    for i, benefit in ipairs(bl) do
-        if is_live(benefit) then
-            pcall(function()
-                chm:Call("ForceSelectBenefit", benefit)
-                selected = selected + 1
-            end)
+        if selecting then
+            if not cleared then
+                Log(TAG .. ": Benefits: clear selection")
+                pcall(function() chm:Call("ClearSelectedBenefits") end)
+                cleared = true
+                ExecuteWithDelay(50, step)
+                return
+            end
+            if index <= count then
+                local benefit = live_bl[index]
+                Log(TAG .. ": Benefits: select " .. index .. "/" .. count)
+                if is_live(benefit) then
+                    local ok = pcall(function() chm:Call("ForceSelectBenefit", benefit) end)
+                    if ok then selected = selected + 1 end
+                end
+                index = index + 1
+                ExecuteWithDelay(50, step)
+                return
+            end
+            Log(TAG .. ": Benefits: finalize selection")
+            pcall(function() chm:Call("FinalizeBenefitSelection") end)
+            state.benefits_set = total_added
+            pcall(save_profile)
+            Log(TAG .. ": Benefits: " .. total_added .. " added, " .. selected .. " selected across " .. count .. " types")
+            return
         end
-    end
-    pcall(function() chm:Call("FinalizeBenefitSelection") end)
 
-    state.benefits_set = total_added
-    Log(TAG .. ": Benefits: " .. total_added .. " added, " .. selected .. " selected across " .. #bl .. " types")
+        local benefit = live_bl[index]
+        if not is_live(benefit) then
+            index, remaining = index + 1, nil
+        else
+            if remaining == nil then
+                local current = 0
+                pcall(function() current = chm:Call("GetBenefitAmount", benefit) end)
+                if type(current) ~= "number" then current = 0 end
+                remaining = math.max(0, 99 - math.floor(current))
+                Log(TAG .. ": Benefits: item " .. index .. "/" .. count .. " needs " .. remaining)
+            end
+            if remaining > 0 then
+                local ok = pcall(function() chm:Call("AddBenefit", benefit, false) end)
+                if ok then total_added = total_added + 1 end
+                remaining = remaining - 1
+            else
+                index, remaining = index + 1, nil
+            end
+        end
+        ExecuteWithDelay(50, step)
+    end
+    ExecuteWithDelay(50, step)
 end
 
 -- ============================================================================
@@ -1451,7 +1497,10 @@ local function run_maxall()
     for i, phase in ipairs(phases) do
         ExecuteWithDelay((i - 1) * 500, function()
             if _G._MAXALL_GEN ~= MY_GEN then return end
-            pcall(phase)
+            local t0 = os.clock()
+            local ok, err = pcall(phase)
+            Log(TAG .. ": Initial phase " .. i .. " took " .. string.format("%.2f", (os.clock() - t0) * 1000) .. "ms"
+                .. (ok and "" or (" ERROR " .. tostring(err))))
         end)
     end
     -- max_benefits() intentionally NOT called here (Phase A).
@@ -1601,7 +1650,10 @@ main_poll_handle = LoopAsync(5000, function()
         for i, phase in ipairs(trophyPhases) do
             ExecuteWithDelay((i - 1) * 500, function()
                 if _G._MAXALL_GEN ~= MY_GEN then return end
-                pcall(phase)
+                local t0 = os.clock()
+                local ok, err = pcall(phase)
+                Log(TAG .. ": Trophy phase " .. i .. " took " .. string.format("%.2f", (os.clock() - t0) * 1000) .. "ms"
+                    .. (ok and "" or (" ERROR " .. tostring(err))))
             end)
         end
 
