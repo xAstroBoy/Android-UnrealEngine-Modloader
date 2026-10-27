@@ -1,22 +1,18 @@
 // modloader/src/core/ue_memory.cpp
-// Runtime resolution of UE's FMallocBinned2 allocator functions.
-//
-// Uses symbols::lib_base() + known offsets to find GMalloc instance and
-// call Malloc/Realloc/Free directly (NOT through vtable — vtable layout
-// varies between builds and the offsets are unreliable).
-//
-// Function offsets confirmed via bindump analysis of libUnreal.so:
-//   FMallocBinned2::Malloc  = base + 0x134C410  (this, size, alignment) -> void*
-//   FMallocBinned2::Realloc = base + 0x134C860  (this, ptr, size, alignment) -> void*
-//   FMallocBinned2::Free    = base + 0x134CD48  (this, ptr)
+// Resolve Unreal's GMalloc through its FMemory::Malloc dispatch rather than
+// version-specific RVAs. The dispatch loads GMalloc and calls vtable slots
+// +0x30/+0x40/+0x50 for Malloc/Realloc/Free on the ARM64 UE builds we support.
 
 #include "modloader/ue_memory.h"
 #include "modloader/symbols.h"
 #include "modloader/logger.h"
 #include "modloader/safe_call.h"
+#include "modloader/pattern_scanner.h"
 
 #include <cstring>
 #include <atomic>
+#include <chrono>
+#include <mutex>
 
 namespace ue_memory
 {
@@ -27,98 +23,134 @@ namespace ue_memory
 
     // Resolved GMalloc instance pointer
     static std::atomic<void *> s_gmalloc{nullptr};
-    static std::atomic<bool> s_initialized{false};
+    static std::mutex s_init_mutex;
+    static std::chrono::steady_clock::time_point s_last_attempt{};
 
     // Resolved function pointers (direct, not vtable)
     static FnMalloc s_fn_malloc = nullptr;
     static FnRealloc s_fn_realloc = nullptr;
     static FnFree s_fn_free = nullptr;
 
-    // Known offsets for PFXVR libUnreal.so (confirmed via bindump)
-    static constexpr uintptr_t GMALLOC_OFFSET_PFXVR = 0x71BDB90; // GMalloc global in .bss
-    static constexpr uintptr_t MALLOC_OFFSET_PFXVR = 0x134C410;  // FMallocBinned2::Malloc
-    static constexpr uintptr_t REALLOC_OFFSET_PFXVR = 0x134C860; // FMallocBinned2::Realloc
-    static constexpr uintptr_t FREE_OFFSET_PFXVR = 0x134CD48;    // FMallocBinned2::Free
+    static bool is_text_pointer(uintptr_t ptr)
+    {
+        return ptr >= pattern::text_start() && ptr < pattern::text_end() &&
+               (ptr & 3) == 0 && safe_call::probe_read(reinterpret_cast<void *>(ptr), 4);
+    }
+
+    // Android's heap pointers may carry a top-byte allocation tag. CPU loads
+    // accept them, while /proc/self/mem (used by probe_read) needs the
+    // underlying untagged virtual address.
+    static bool probe_pointer(const void *ptr, size_t size)
+    {
+        const uintptr_t address = reinterpret_cast<uintptr_t>(ptr) & 0x00FFFFFFFFFFFFFFULL;
+        return safe_call::probe_read(reinterpret_cast<const void *>(address), size);
+    }
+
+    static uintptr_t decode_adrp_page(uint32_t instruction, uintptr_t pc)
+    {
+        if ((instruction & 0x9F000000) != 0x90000000)
+            return 0;
+        int64_t immediate = static_cast<int64_t>(((instruction >> 5) & 0x7FFFF) << 2) |
+                            ((instruction >> 29) & 3);
+        if (immediate & (1 << 20))
+            immediate -= (1 << 21);
+        return (pc & ~uintptr_t(0xFFF)) + immediate * 0x1000;
+    }
 
     static bool try_resolve()
     {
-        uintptr_t base = symbols::lib_base();
-        if (base == 0)
+        if (!symbols::lib_base() || !pattern::text_start())
         {
-            logger::log_error("UE_MEM", "Cannot resolve: lib_base is 0");
+            logger::log_warn("UE_MEM", "Cannot resolve: engine text unavailable");
             return false;
         }
 
-        logger::log_info("UE_MEM", "Engine library base at %p", (void *)base);
-
-        // Resolve GMalloc instance
-        uintptr_t gmalloc_ptr_addr = base + GMALLOC_OFFSET_PFXVR;
-
-        if (!safe_call::probe_read(reinterpret_cast<void *>(gmalloc_ptr_addr), 8))
+        // FMemory::Malloc dispatch sequence, anchored on its virtual Malloc
+        // call. ADRP/GOT displacements and the library base are decoded live.
+        const auto matches = pattern::scan_all(
+            "28 01 40 F9 ?? ?? ?? B4 09 01 40 F9 23 19 40 F9 E0 03 08 AA");
+        for (void *match : matches)
         {
-            logger::log_warn("UE_MEM", "Cannot read at base+0x%lX (%p)",
-                             (unsigned long)GMALLOC_OFFSET_PFXVR, (void *)gmalloc_ptr_addr);
-            return false;
+            const uintptr_t hit = reinterpret_cast<uintptr_t>(match);
+            if (hit < pattern::text_start() + 16 ||
+                !safe_call::probe_read(reinterpret_cast<void *>(hit - 16), 20))
+                continue;
+            const uint32_t adrp = *reinterpret_cast<const uint32_t *>(hit - 16);
+            const uint32_t ldr = *reinterpret_cast<const uint32_t *>(hit - 4);
+            if ((adrp & 31) != 9 || (ldr & 0xFFC00000) != 0xF9400000 ||
+                (ldr & 31) != 9 || ((ldr >> 5) & 31) != 9)
+            {
+                logger::log_warn("UE_MEM", "Dispatch candidate %p has unexpected ADRP/LDR", match);
+                continue;
+            }
+            const uintptr_t page = decode_adrp_page(adrp, hit - 16);
+            if (!page)
+                continue;
+            const uintptr_t slot = page + (((ldr >> 10) & 0xFFF) * 8);
+            if (!safe_call::probe_read(reinterpret_cast<void *>(slot), sizeof(void *)))
+            {
+                logger::log_warn("UE_MEM", "Dispatch candidate GOT slot %p unreadable", (void *)slot);
+                continue;
+            }
+            void *global = *reinterpret_cast<void **>(slot);
+            if (!global || !probe_pointer(global, sizeof(void *)))
+            {
+                logger::log_warn("UE_MEM", "Dispatch candidate GOT slot %p -> global %p not ready", (void *)slot, global);
+                continue;
+            }
+            void *instance = *reinterpret_cast<void **>(global);
+            if (!instance || !probe_pointer(instance, sizeof(void *)))
+            {
+                logger::log_warn("UE_MEM", "Dispatch candidate global %p -> instance %p not ready", global, instance);
+                continue;
+            }
+            void *vtable = *reinterpret_cast<void **>(instance);
+            if (!vtable || !probe_pointer(static_cast<uint8_t *>(vtable) + 0x50, sizeof(void *)))
+            {
+                logger::log_warn("UE_MEM", "Dispatch candidate instance %p -> vtable %p invalid", instance, vtable);
+                continue;
+            }
+            const uintptr_t malloc_ptr = *reinterpret_cast<uintptr_t *>(static_cast<uint8_t *>(vtable) + 0x30);
+            const uintptr_t realloc_ptr = *reinterpret_cast<uintptr_t *>(static_cast<uint8_t *>(vtable) + 0x40);
+            const uintptr_t free_ptr = *reinterpret_cast<uintptr_t *>(static_cast<uint8_t *>(vtable) + 0x50);
+            if (!is_text_pointer(malloc_ptr) || !is_text_pointer(realloc_ptr) ||
+                !is_text_pointer(free_ptr))
+            {
+                logger::log_warn("UE_MEM", "Dispatch vtable slots invalid: %p %p %p, text %p-%p",
+                                 (void *)malloc_ptr, (void *)realloc_ptr, (void *)free_ptr,
+                                 (void *)pattern::text_start(), (void *)pattern::text_end());
+                continue;
+            }
+
+            s_fn_malloc = reinterpret_cast<FnMalloc>(malloc_ptr);
+            s_fn_realloc = reinterpret_cast<FnRealloc>(realloc_ptr);
+            s_fn_free = reinterpret_cast<FnFree>(free_ptr);
+            s_gmalloc.store(instance);
+            logger::log_info("UE_MEM", "GMalloc resolved through FMemory dispatch: global=%p instance=%p",
+                             global, instance);
+            logger::log_info("UE_MEM", "Malloc=%p Realloc=%p Free=%p",
+                             (void *)malloc_ptr, (void *)realloc_ptr, (void *)free_ptr);
+            return true;
         }
-
-        void *gmalloc_instance = *reinterpret_cast<void **>(gmalloc_ptr_addr);
-
-        if (!gmalloc_instance)
-        {
-            logger::log_warn("UE_MEM", "GMalloc at %p is NULL — not yet initialized",
-                             (void *)gmalloc_ptr_addr);
-            return false;
-        }
-        // A game update can move this global while leaving the old address
-        // readable. It then contains instruction bytes rather than FMalloc*.
-        // Never dispatch through such a value (PFXVR 1.10 did exactly that).
-        if (!safe_call::probe_read(gmalloc_instance, sizeof(void *)))
-        {
-            logger::log_warn("UE_MEM", "GMalloc candidate %p is not mapped; refusing stale offsets", gmalloc_instance);
-            return false;
-        }
-        void *vtable = *reinterpret_cast<void **>(gmalloc_instance);
-        if (!vtable || !safe_call::probe_read(vtable, sizeof(void *)))
-        {
-            logger::log_warn("UE_MEM", "GMalloc candidate %p has no readable vtable; refusing stale offsets", gmalloc_instance);
-            return false;
-        }
-
-        // Resolve function pointers directly by offset
-        auto fn_malloc = reinterpret_cast<FnMalloc>(base + MALLOC_OFFSET_PFXVR);
-        auto fn_realloc = reinterpret_cast<FnRealloc>(base + REALLOC_OFFSET_PFXVR);
-        auto fn_free = reinterpret_cast<FnFree>(base + FREE_OFFSET_PFXVR);
-
-        // Validate all three are readable code
-        if (!safe_call::probe_read(reinterpret_cast<void *>(fn_malloc), 4) ||
-            !safe_call::probe_read(reinterpret_cast<void *>(fn_realloc), 4) ||
-            !safe_call::probe_read(reinterpret_cast<void *>(fn_free), 4))
-        {
-            logger::log_error("UE_MEM", "Function pointers not readable — offsets may be wrong");
-            return false;
-        }
-
-        logger::log_info("UE_MEM", "GMalloc instance: %p", gmalloc_instance);
-        logger::log_info("UE_MEM", "  Malloc  = %p (base+0x%lX)", (void *)fn_malloc, (unsigned long)MALLOC_OFFSET_PFXVR);
-        logger::log_info("UE_MEM", "  Realloc = %p (base+0x%lX)", (void *)fn_realloc, (unsigned long)REALLOC_OFFSET_PFXVR);
-        logger::log_info("UE_MEM", "  Free    = %p (base+0x%lX)", (void *)fn_free, (unsigned long)FREE_OFFSET_PFXVR);
-
-        s_gmalloc.store(gmalloc_instance);
-        s_fn_malloc = fn_malloc;
-        s_fn_realloc = fn_realloc;
-        s_fn_free = fn_free;
-
-        return true;
+        logger::log_warn("UE_MEM", "GMalloc dispatch not found or failed structural validation (%zu matches)",
+                         matches.size());
+        return false;
     }
 
     // ═══ PUBLIC API ═════════════════════════════════════════════════════════
 
     bool init()
     {
-        if (s_initialized.load())
-            return s_gmalloc.load() != nullptr;
-
-        s_initialized.store(true);
+        if (s_gmalloc.load())
+            return true;
+        std::lock_guard<std::mutex> lock(s_init_mutex);
+        if (s_gmalloc.load())
+            return true;
+        const auto now = std::chrono::steady_clock::now();
+        if (s_last_attempt.time_since_epoch().count() != 0 &&
+            now - s_last_attempt < std::chrono::seconds(5))
+            return false;
+        s_last_attempt = now;
 
         if (try_resolve())
         {
@@ -132,7 +164,7 @@ namespace ue_memory
 
     bool available()
     {
-        return s_gmalloc.load() != nullptr;
+        return s_gmalloc.load() != nullptr || init();
     }
 
     void *malloc(size_t size, uint32_t alignment)

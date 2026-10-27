@@ -35,11 +35,13 @@ local MY_GEN = _G._OPM_GEN
 
 -- ── Signatures (unique, IDA-verified) + current-build RVA fallback ──────────
 local SIG = {
-  wpc_swset     = { "E8 CC 8C 52 29 00 40 B9 C8 CC AC 72 0C 00 80 12 2D 10 40 39 28 7D 28 9B", 0x4A2524C },
+  -- These two semantic anchors occur exactly once in both the prior binary
+  -- and PFXVR 1.10. The surrounding register allocation changed on update.
+  wpc_swset     = { "E8 CC 8C 52 29 00 40 B9", 0x4A2524C },
   wpc_coindoor  = { "A8 4B 8C 52 29 00 40 B9 2C 10 40 39 2B 00 80 52 0A 68 68 38 29 05 00 51", 0x4A252A8 },
   wpc_dbgtoggle = { "08 18 94 52 88 00 A0 72 09 68 68 38 29 01 00 52 09 68 28 38 C0 03 5F D6", 0x4A2531C },
   wpc_playsound = { "00 C0 03 91 21 00 40 79 DD B4 FF 17", 0x4A25310 },
-  s11_swset     = { "FD 7B BE A9 F4 4F 01 A9 FD 03 00 91 F4 03 01 AA F3 03 00 AA 00 78 40 F9 21 00 40 B9 8B A0 FE 97", 0x4A19900 },
+  s11_swset     = { "00 78 40 F9 21 00 40 B9", 0x4A19900, -0x14 },
   s11_coindoor  = { "28 00 40 B9 00 78 40 F9 22 10 40 39 E1 03 08 2A 8F A0 FE 17 28 00 40 B9", 0x4A199A4 },
   s11_dbgtoggle = { "08 A0 59 39 08 01 00 52 08 A0 19 39 C0 03 5F D6", 0x4A199CC },
   s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 68 01 00 B4 89 0E 85 52", 0x4A19B70 },
@@ -72,7 +74,7 @@ local function resolve(name)
   local addr = 0
   pcall(function()
     local m = AOBScan(s[1], "libUnreal.so", 2)
-    if m and #m == 1 then addr = m[1].abs end
+    if m and #m == 1 then addr = m[1].abs + (s[3] or 0) end
   end)
   if addr == 0 then Log(TAG .. ": " .. name .. " signature unresolved; native call deferred") end
   return addr
