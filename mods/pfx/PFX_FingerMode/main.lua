@@ -217,7 +217,7 @@ local function epi_init()
   local ep = FindFirstOf("EnhancedPlayerInput")
   if not live(ep) then EPI.addr = 0; return false end
   EPI.addr = PtrToInt(ep:GetAddress())
-  EPI.gr, EPI.gl, EPI.pr, EPI.pl = 0, 0, -1, -1
+  EPI.gr, EPI.gl, EPI.pr, EPI.pl = 0, 0, 0, 0
   -- pure analog grip squeeze (no grab-state latching); fall back to Grab action.
   for _, x in ipairs(FindAllOf("InputAction") or {}) do
     local n = x:GetFullName() or ""
@@ -240,6 +240,7 @@ local function action_val(ia, cachefield)
   local buf = MemReadU64(EPI.addr + OFF_ACTION_MAP)
   if not heap(buf) then return 0 end
   local pos = EPI[cachefield]
+  if pos == -1 then return 0 end
   if pos and pos >= 0 and MemReadU64(pos) == ia then
     return rd_double(pos + OFF_ACTION_VAL)
   end
@@ -301,35 +302,49 @@ end
 local function ovr_poll()
   if not ovr_setup() then return false end
   -- GS6 gets the TAGGED pointer (write); reads use the tag-stripped rbuf.
-  pcall(function() CallNative(IntToPtr(OVR.base + OVR_GS6), "iup", OVR.mask, IntToPtr(OVR.buf)) end)
+  local ok = pcall(function()
+    CallNative(IntToPtr(OVR.base + OVR_GS6), "iup", OVR.mask, IntToPtr(OVR.buf))
+  end)
+  if not ok then return false end
   OVR.r = MemReadFloat(OVR.rbuf + OVR_HT_R)
   OVR.l = MemReadFloat(OVR.rbuf + OVR_HT_L)
-  return true
+  return type(OVR.r) == "number" and type(OVR.l) == "number"
+     and finite(OVR.r) and finite(OVR.l)
+     and OVR.r >= 0 and OVR.r <= 1 and OVR.l >= 0 and OVR.l <= 1
 end
 
 -- returns "right" / "left" / nil depending on which grip is held.
 -- Primary: raw OVRPlugin HandTrigger. Fallback: Enhanced Input action value.
 local _grip_retry = 0
+local _epi_next_retry = 0
 local function grip_state()
   -- raw hardware grip (preferred)
   if ovr_poll() then
     local r, l = OVR.r or 0, OVR.l or 0
     if finite(r) and r > GRIP_ON then return "right" end
     if finite(l) and l > GRIP_ON then return "left" end
-    return nil
   end
+  -- The OVR call can succeed yet return zero for both controllers on some
+  -- runtime versions. Still check the game's Enhanced Input grip values.
   -- fallback: Enhanced Input (self-healing address resolution)
-  if EPI.addr == 0 or EPI.gr == 0 then epi_init() end
+  if EPI.addr == 0 or EPI.gr == 0 then
+    local now = os.clock()
+    if now < _epi_next_retry then return nil end
+    _epi_next_retry = now + 2
+    epi_init()
+  end
   if EPI.addr == 0 or EPI.gr == 0 then return nil end
+  if EPI.pr == -1 or (EPI.gl ~= 0 and EPI.pl == -1) then
+    _grip_retry = _grip_retry + 1
+    if _grip_retry >= 30 then
+      _grip_retry = 0
+      if EPI.pr == -1 then EPI.pr = 0 end
+      if EPI.pl == -1 then EPI.pl = 0 end
+    end
+  end
   local vr = action_val(EPI.gr, "pr")
   local vl = (EPI.gl ~= 0) and action_val(EPI.gl, "pl") or 0
   if not (finite(vr) and finite(vl)) then EPI.addr = 0; return nil end
-  if EPI.pr == -1 then
-    _grip_retry = _grip_retry + 1
-    if _grip_retry >= 30 then _grip_retry = 0; epi_init() end
-  else
-    _grip_retry = 0
-  end
   if vr > GRIP_ON then return "right" elseif vl > GRIP_ON then return "left" end
   return nil
 end

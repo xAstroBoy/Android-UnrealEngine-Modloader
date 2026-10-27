@@ -146,22 +146,22 @@ local ACTIONS = {
 
     {
         id="ball_save", toggle=true, label="Ball Save (Infinite)",
-        fn=function()
+        fn=function(desired)
             local api = rawget(_G, "PFX_Cheats")
-            if api and api.toggle_ball_save then
-                ball_save_on = not not api.toggle_ball_save()
+            if api and api.set_ball_save then
+                ball_save_on = not not api.set_ball_save(desired)
                 return "Ball Save: " .. (ball_save_on and "ON" or "OFF")
             end
-            ball_save_on = not ball_save_on
+            ball_save_on = desired
             return "Ball Save: " .. (ball_save_on and "ON" or "OFF") .. " (local)"
         end,
     },
     {
         id="big_ball", toggle=true, label="Big Ball",
-        fn=function()
+        fn=function(desired)
             local api = rawget(_G, "PFX_Cheats")
-            if api and api.toggle_big_ball then
-                local on, msg = api.toggle_big_ball()
+            if api and api.set_big_ball then
+                local on, msg = api.set_big_ball(desired)
                 return "BigBall: " .. tostring(msg or on)
             end
             return "BigBall: PFX_Cheats not loaded"
@@ -169,10 +169,10 @@ local ACTIONS = {
     },
     {
         id="large_flippers", toggle=true, label="Large Flippers",
-        fn=function()
+        fn=function(desired)
             local api = rawget(_G, "PFX_Cheats")
-            if api and api.toggle_large_flippers then
-                local on, msg = api.toggle_large_flippers()
+            if api and api.set_large_flippers then
+                local on, msg = api.set_large_flippers(desired)
                 return "Flippers: " .. tostring(msg or on)
             end
             return "Flippers: PFX_Cheats not loaded"
@@ -205,11 +205,13 @@ local ACTIONS = {
         end,
     },
     {
-        id="finger_mode", toggle=true, label="Finger Mode",
-        fn=function()
+        id="finger_mode", toggle=true, label="Finger Mode (hold grip)",
+        fn=function(desired)
             local api = rawget(_G, "PFX_FingerMode")
-            if api and api.toggle then
-                local on = api.toggle()
+            if api and api.enable and api.disable then
+                if desired then api.enable() else api.disable() end
+                local on = desired
+                if api.is_enabled then on = not not api.is_enabled() end
                 return "Finger: " .. (on and "ON" or "OFF")
             end
             return "Finger: PFX_FingerMode not loaded"
@@ -227,13 +229,13 @@ local ACTIONS = {
     },
     {
         id="cheat_logstates", toggle=true, label="Log Game States",
-        fn=function()
+        fn=function(desired)
             local api = rawget(_G, "PFX_Cheats")
-            if api and api.toggle_log_states then
-                log_states_on = not not api.toggle_log_states()
+            if api and api.set_log_states then
+                log_states_on = not not api.set_log_states(desired)
                 return "LogStates: " .. (log_states_on and "ON" or "OFF")
             end
-            log_states_on = not log_states_on
+            log_states_on = desired
             return "LogStates: " .. (log_states_on and "ON" or "OFF") .. " (local)"
         end,
     },
@@ -276,17 +278,17 @@ local ACTIONS = {
     { id="hdr_op", header=true, label="== WILLIAMS OPERATOR ==" },
 
     { id="op_mode", toggle=true, label="Operator Menu  (R-stick nav/ENTER, A=ESC, X=HELP)",
-      fn=function()
+      fn=function(desired)
         local api = rawget(_G, "PFX_Operator"); if not api then return "Operator: mod not loaded" end
-        local on = api.operator_toggle and api.operator_toggle()
+        local on = api.operator_mode and api.operator_mode(desired)
         return on and "Operator Menu ON — hold stick-click to enter; stick +/-, A=back"
                   or  "Operator Menu OFF"
     end },
 
     { id="op_door", toggle=true, label="Coin Door  (hold OPEN for service)",
-      fn=function()
+      fn=function(desired)
         local api = rawget(_G, "PFX_Operator"); if not api then return "Operator: mod not loaded" end
-        local on = api.door(not (api.door_on and api.door_on()))
+        local on = api.door(desired)
         return "Coin door " .. (on and "OPEN (held) — now press ENTER" or "closed")
     end },
     { id="op_enter", label="Service ENTER / Begin Test", fn=function()
@@ -422,7 +424,8 @@ local function action_toggle_state(idx)
     local id = a.id
     local api = rawget(_G, "PFX_Cheats")
     if id == "ball_save" then
-        return (api and api.cheats and not not api.cheats.infinite_ball_save) or ball_save_on
+        if api and api.cheats then return not not api.cheats.infinite_ball_save end
+        return ball_save_on
     elseif id == "big_ball" then
         return (api and api.cheats and not not api.cheats.big_ball) or false
     elseif id == "large_flippers" then
@@ -435,7 +438,8 @@ local function action_toggle_state(idx)
         end
         return false
     elseif id == "cheat_logstates" then
-        return (api and api.cheats and not not api.cheats.log_game_states) or log_states_on
+        if api and api.cheats then return not not api.cheats.log_game_states end
+        return log_states_on
     elseif id == "op_mode" then
         local oapi = rawget(_G, "PFX_Operator")
         if oapi and oapi.operator_on then local ok,v = pcall(oapi.operator_on); if ok then return not not v end end
@@ -450,8 +454,8 @@ end
 
 -- Sync the OptionsEntry Type=1 carousel to the actual toggle state.
 -- Uses syncing_guard (string-keyed) to prevent the hook from re-firing.
-local function sync_switcher_widget(idx)
-    local btn = action_buttons[idx]
+local function sync_switcher_widget(idx, widget)
+    local btn = widget or action_buttons[idx]
     if not is_live(btn) then return end
     local on = action_toggle_state(idx)
     local target = on and 1 or 0
@@ -493,7 +497,10 @@ local function dispatch_action(idx, source)
     click_stats.last_src = source
 
     local result = "?"
-    local ok = pcall(function() result = tostring(a.fn() or get_action_label(idx)) end)
+    local ok = pcall(function()
+        local desired = a.toggle and not action_toggle_state(idx) or nil
+        result = tostring(a.fn(desired) or get_action_label(idx))
+    end)
     if not ok then result = "ERROR" end
 
     Log(TAG .. ": [" .. source .. "] [" .. a.id .. "] -> " .. result)
@@ -892,11 +899,11 @@ local ok5, err5 = pcall(function()
             click_stats.last_id  = a.id
             click_stats.last_src = "switcher"
             local result = "?"
-            pcall(function() result = tostring(a.fn() or a.id) end)
+            pcall(function() result = tostring(a.fn(new_state) or a.id) end)
             Log(TAG .. ": [switcher] [" .. a.id .. "] " .. (new_state and "ON" or "OFF") .. " -> " .. result)
         end
 
-        sync_switcher_widget(idx)
+        sync_switcher_widget(idx, entry)
     end)
 end)
 Log(TAG .. ": HandleSwitcherValueChanged hook: " .. (ok5 and "OK" or ("FAILED: " .. tostring(err5))))
