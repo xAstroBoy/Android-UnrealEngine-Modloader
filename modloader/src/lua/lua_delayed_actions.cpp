@@ -134,26 +134,37 @@ namespace lua_delayed
                 }
 
                 auto callback_start = std::chrono::steady_clock::now();
-                auto result = action.callback();
+                try
+                {
+                    // A regular sol::function call invokes Lua without a protected
+                    // boundary. An error in any delayed mod callback then reaches
+                    // sol's panic handler and aborts the entire game thread.
+                    sol::protected_function callback(action.callback);
+                    auto result = callback();
+                    if (!result.valid())
+                    {
+                        sol::error err = result;
+                        logger::log_error("DELAY", "Delayed action %lu owner=%s error: %s",
+                                          (unsigned long)action.handle, action.owner.c_str(), err.what());
+                        action.cancelled = true;
+                    }
+                    else if (action.is_loop && result.get_type() == sol::type::boolean && result.get<bool>())
+                    {
+                        action.cancelled = true;
+                    }
+                }
+                catch (const std::exception &err)
+                {
+                    logger::log_error("DELAY", "Delayed action %lu owner=%s exception: %s",
+                                      (unsigned long)action.handle, action.owner.c_str(), err.what());
+                    action.cancelled = true;
+                }
                 double callback_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - callback_start).count();
                 auto &bucket = s_perf[action.owner.empty() ? "<unowned>" : action.owner];
                 bucket.calls++;
                 bucket.total_ms += callback_ms;
                 bucket.max_ms = std::max(bucket.max_ms, callback_ms);
-                if (!result.valid())
-                {
-                    sol::error err = result;
-                    logger::log_error("DELAY", "Delayed action %lu error: %s",
-                                      (unsigned long)action.handle, err.what());
-                }
-                else if (action.is_loop && result.get_type() == sol::type::boolean && result.get<bool>())
-                {
-                    // Mods use `return true` to end one-shot poll/tap loops.
-                    // Previously the scheduler discarded the callback result,
-                    // leaving these loops alive indefinitely on the game thread.
-                    action.cancelled = true;
-                }
             }
         }
 
