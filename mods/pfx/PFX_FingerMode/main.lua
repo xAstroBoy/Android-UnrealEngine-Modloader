@@ -668,14 +668,20 @@ local function start_prewarm()
     if _G._FM_GEN ~= MY_GEN then return true end        -- superseded by a reload
     if not enabled then prewarm_active = false; return true end
     local s = get_S(); if s == 0 then return false end
-    local cab = get_cabinet(); if not cab then return false end   -- FindAllOf; cached after 1st
+    -- A cabinet lookup scans all ball actors. Keep it out of the hub and the
+    -- table's idle startup; it is only useful after a ball enters play.
+    local hasball = false
+    each_ball(s, function(_, bs, h)
+      if ball_active(h) then
+        local x, y = ball_pos(bs)
+        if not is_parked(x, y) then hasball = true end
+      end
+    end)
+    if not hasball then return false end
+    local cab = get_cabinet(); if not cab then return false end
     if cal_cool > 0 then cal_cool = cal_cool - 1 end
     if cal_cab ~= cab and cal_cool == 0 then
-      local hasball = false                             -- cheap memory precheck (no FindAllOf)
-      each_ball(s, function(i, bs, h)
-        if ball_active(h) then local x, y = ball_pos(bs); if not is_parked(x, y) then hasball = true end end
-      end)
-      if hasball and not calibrate(cab, s) then cal_cool = 90 end
+      if not calibrate(cab, s) then cal_cool = 90 end
     end
     return false
   end)
@@ -753,11 +759,17 @@ pcall(function() RegisterCommand("finger_release", function()
 end) end)
 
 pcall(function() RegisterCommand("finger_status", function()
-  local s = get_S(); local cab = get_cabinet(); local n = 0
-  if s ~= 0 then each_ball(s, function(_, bs) local x,y = ball_pos(bs); if not is_parked(x,y) then n = n+1 end end) end
+  local s = get_S(); local cab = get_cabinet(); local n, eligible = 0, 0
+  if s ~= 0 then each_ball(s, function(_, bs, h)
+    local x, y = ball_pos(bs)
+    if not is_parked(x, y) then
+      n = n + 1
+      if ball_active(h) then eligible = eligible + 1 end
+    end
+  end) end
   local g = grip_state() or "none"
-  return string.format("armed=%s grip=%s grabbing=%s S=0x%X cabinet=%s active_balls=%d gain=%.0f vmax=%.1f",
-    tostring(enabled), g, tostring(grabbing), s, cab and cab:GetName() or "none", n, STEER_GAIN, STEER_VMAX)
+  return string.format("armed=%s grip=%s grabbing=%s S=0x%X cabinet=%s nonparked=%d eligible=%d gain=%.0f vmax=%.1f",
+    tostring(enabled), g, tostring(grabbing), s, cab and cab:GetName() or "none", n, eligible, STEER_GAIN, STEER_VMAX)
 end) end)
 
 pcall(function() RegisterCommand("finger_grip", function()
@@ -824,9 +836,6 @@ _G.PFX_FingerMode = {
   get_S = get_S,
 }
 
-install_capture()
-ovr_setup()
-epi_init()
 setup_hooks()
 arm()   -- auto-arm: grip-hold works immediately on load, no manual enable needed
 Log(TAG .. ": v6.2 loaded + ARMED — HOLD GRIP, free x/y, in-play balls only. bridge: finger_on/off, finger_status, finger_grip, finger_ovrmask, finger_dump, finger_tune")

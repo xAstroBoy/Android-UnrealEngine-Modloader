@@ -536,19 +536,22 @@ local function get_llc(w)
     return is_live(llc) and llc or nil
 end
 
+local function rename_legal_button_on(w)
+    if not is_live(w) then return end
+    local lb = get_legal_button(w)
+    if not lb then return end
+    set_button_text(lb, "MODS")
+    clear_button_icon(lb)
+    pcall(function() lb:Call("SetHasNotificationMark", true) end)
+end
+
 local function rename_legal_button_all()
     local all = nil
     pcall(function() all = FindAllOf("WBP_WristMenuSettings_C") end)
     if not all then return end
     for _, w in ipairs(all) do
         if is_live(w) then
-            pcall(function()
-                local lb = get_legal_button(w)
-                if not lb then return end
-                set_button_text(lb, "MODS")
-                clear_button_icon(lb)
-                pcall(function() lb:Call("SetHasNotificationMark", true) end)
-            end)
+            pcall(rename_legal_button_on, w)
         end
     end
 end
@@ -785,7 +788,9 @@ end
 -- Construct: rename Legal→MODS
 local ok, err = pcall(function()
     RegisterHook("WBP_WristMenuSettings_C:Construct", function(ctx)
-        pcall(rename_legal_button_all)
+        -- Construct fires once for each Settings instance. A global UObject
+        -- scan on every Construct caused repeated startup frame stalls.
+        pcall(rename_legal_button_on, ctx_obj(ctx))
     end)
 end)
 Log(TAG .. ": Construct hook: " .. (ok and "OK" or ("FAILED: " .. tostring(err))))
