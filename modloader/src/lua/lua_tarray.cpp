@@ -131,7 +131,9 @@ namespace lua_tarray
     //   TPair<Key,Value> + int32 HashNextId + int32 HashIndex
     // The hash table is an array of int32 bucket heads (FSetElementId).
     //
-    // ARM64 FScriptSet layout:
+    // ARM64 FScriptSet layout (verified live on PFX VR 1.13: a TMap<int32,...>
+    // with 46 entries reads HashSize=32 at +72, 0 at +76, and the owning
+    // struct's next field — a TArray data pointer — at +80):
     //   [Sparse Array: 56 bytes]
     //     offset  0: void*  Data             (8 bytes)
     //     offset  8: int32  ArrayNum          (4 bytes)
@@ -139,17 +141,209 @@ namespace lua_tarray
     //     offset 16: TBitArray inline         (32 bytes: 16 InlineData + 8 SecPtr + 4 NumBits + 4 MaxBits)
     //     offset 48: int32  FirstFreeIndex    (4 bytes)
     //     offset 52: int32  NumFreeIndices    (4 bytes)
-    //   [Hash Allocator: 24 bytes + HashSize]
-    //     offset 56: FScriptContainerElement InlineData[1] (8 bytes — inline storage for 1 bucket)
-    //     offset 64: void*  SecondaryHeapPtr  (8 bytes — heap-allocated bucket array ptr)
-    //     offset 72: int32  HashNum           (4 bytes — current number of buckets)
-    //     offset 76: int32  HashMax           (4 bytes — allocated capacity)
-    //   offset 80: int32  HashSize            (4 bytes — number of hash buckets)
+    //   [Hash: TInlineAllocator<1> + HashSize]
+    //     offset 56: int32  InlineData[0]     (bucket head when HashSize == 1; 4 bytes + 4 pad)
+    //     offset 64: int32* SecondaryData     (heap bucket array when HashSize > 1)
+    //     offset 72: int32  HashSize          (number of buckets)
+    //   offset 76: padding — sizeof(FScriptSet) == 80. Offset 80 and beyond
+    //   belong to the OWNER of the map; never write there.
     //
     // Hash fields within each entry (at end of stride):
     //     entry + stride - 8: int32 HashNextId  (next element in same bucket, -1 = end)
     //     entry + stride - 4: int32 HashIndex   (which bucket this element is in)
     // ═══════════════════════════════════════════════════════════════════════
+    static constexpr int32_t SET_HASH_INLINE_OFF = 56;
+    static constexpr int32_t SET_HASH_HEAP_OFF = 64;
+    static constexpr int32_t SET_HASH_SIZE_OFF = 72;
+
+    // UE TSet::NumberOfHashBuckets with the default set allocator
+    // (AverageNumberOfElementsPerHashBucket=2, BaseNumberOfHashBuckets=8,
+    // MinNumberOfHashedElements=4). Verified live: 46 -> 32, 250 -> 256.
+    static int32_t ue_hash_bucket_count(int32_t num)
+    {
+        if (num < 4)
+            return 1;
+        uint32_t want = static_cast<uint32_t>(num) / 2 + 8;
+        uint32_t size = 1;
+        while (size < want)
+            size <<= 1;
+        return static_cast<int32_t>(size);
+    }
+
+    // How a key's GetTypeHash is computed. Anything not listed is None and the
+    // map is never mutated.
+    enum class KeyHash
+    {
+        None,
+        Identity, // int8..int32, uint8..uint32, enums, bytes: GetTypeHash(x) == x
+        Int64,    // GetTypeHash(int64) == (uint32)v + (uint32)(v >> 32) * 23
+        // FName, and structs that are exactly one FName (FGameplayTag):
+        //   GetTypeHash(FNameEntryId v) + Number, with
+        //   GetTypeHash(FNameEntryId v) = v + (v >> 4) + (v >> 16).
+        // Fitted on PFXVR 1.13 against 67 engine-placed entries of six gameplay-
+        // tag maps (incl. MATCH_10..MATCH_18, which differ only in Number). The
+        // (v >> 16) block term is only pinned down modulo the bucket counts seen,
+        // so a key is accepted only when its name block was confirmed on live
+        // entries (s_fname_blocks below).
+        FNameEntry,
+    };
+
+    // Name-pool blocks (ComparisonIndex >> 16) whose FNameEntry hash was
+    // reproduced on an engine-built map of at least 16 buckets.
+    static std::mutex s_fname_blk_mtx;
+    static std::unordered_set<uint32_t> s_fname_blocks;
+
+    static bool fname_block_confirmed(uint32_t comparison_index)
+    {
+        std::lock_guard<std::mutex> lk(s_fname_blk_mtx);
+        return s_fname_blocks.count(comparison_index >> 16) > 0;
+    }
+
+    // A struct key that is exactly one FName at offset 0 (FGameplayTag) hashes
+    // as that FName. Resolved from reflection, not from the struct's name.
+    static bool struct_is_single_fname(ue::FProperty *key_prop, int32_t key_size)
+    {
+        // FName is {ComparisonIndex, Number} or, with case-preserving names,
+        // {ComparisonIndex, Number, DisplayIndex} (PFXVR 1.13: 12 bytes).
+        if (key_size != 8 && key_size != 12)
+            return false;
+        ue::UStruct *inner = ue::read_field<ue::UStruct *>(key_prop, ue::fprop::STRUCT_INNER_STRUCT_OFF());
+        if (!inner || !ue::is_mapped_ptr(inner))
+            return false;
+        auto fields = reflection::walk_properties(inner, true);
+        if (fields.size() != 1)
+            return false;
+        const auto &f = fields[0];
+        return f.raw && f.offset == 0 && f.element_size == key_size &&
+               reflection::classify_property(reinterpret_cast<const ue::FField *>(f.raw)) ==
+                   reflection::PropType::NameProperty;
+    }
+
+    static KeyHash key_hash_kind(ue::FProperty *key_prop, int32_t key_size)
+    {
+        if (!key_prop || !ue::is_mapped_ptr(key_prop))
+            return KeyHash::None;
+        switch (reflection::classify_property(reinterpret_cast<const ue::FField *>(key_prop)))
+        {
+        case reflection::PropType::ByteProperty:
+        case reflection::PropType::Int8Property:
+        case reflection::PropType::Int16Property:
+        case reflection::PropType::UInt16Property:
+        case reflection::PropType::IntProperty:
+        case reflection::PropType::UInt32Property:
+        case reflection::PropType::EnumProperty:
+            return (key_size == 1 || key_size == 2 || key_size == 4) ? KeyHash::Identity : KeyHash::None;
+        case reflection::PropType::Int64Property:
+        case reflection::PropType::UInt64Property:
+            return key_size == 8 ? KeyHash::Int64 : KeyHash::None;
+        case reflection::PropType::NameProperty:
+            return (key_size == 8 || key_size == 12) ? KeyHash::FNameEntry : KeyHash::None;
+        case reflection::PropType::StructProperty:
+            return struct_is_single_fname(key_prop, key_size) ? KeyHash::FNameEntry : KeyHash::None;
+        default:
+            return KeyHash::None;
+        }
+    }
+
+    static uint32_t compute_key_hash(KeyHash kind, const uint8_t *key, int32_t key_size)
+    {
+        switch (kind)
+        {
+        case KeyHash::Identity:
+            if (key_size == 1)
+                return key[0];
+            if (key_size == 2)
+                return *reinterpret_cast<const uint16_t *>(key);
+            return *reinterpret_cast<const uint32_t *>(key);
+        case KeyHash::Int64:
+        {
+            uint64_t v = *reinterpret_cast<const uint64_t *>(key);
+            return static_cast<uint32_t>(v) + static_cast<uint32_t>(v >> 32) * 23u;
+        }
+        case KeyHash::FNameEntry:
+        {
+            uint32_t v = *reinterpret_cast<const uint32_t *>(key);
+            return v + (v >> 4) + (v >> 16) + *reinterpret_cast<const uint32_t *>(key + 4);
+        }
+        default:
+            return 0;
+        }
+    }
+
+    // Mark the free slots of a sparse array (walks the free list).
+    static std::vector<bool> sparse_free_slots(const uint8_t *sparse_base, int32_t entry_stride)
+    {
+        const uint8_t *data = *reinterpret_cast<const uint8_t *const *>(sparse_base);
+        int32_t array_num = *reinterpret_cast<const int32_t *>(sparse_base + 8);
+        int32_t first_free = *reinterpret_cast<const int32_t *>(sparse_base + 48);
+        int32_t num_free_idx = *reinterpret_cast<const int32_t *>(sparse_base + 52);
+        std::vector<bool> is_free(array_num > 0 ? array_num : 0, false);
+        if (!data || array_num <= 0 || first_free < 0 || num_free_idx <= 0)
+            return is_free;
+        int32_t idx = first_free;
+        int32_t safety = num_free_idx + 1;
+        while (idx >= 0 && idx < array_num && safety-- > 0)
+        {
+            is_free[idx] = true;
+            idx = *reinterpret_cast<const int32_t *>(data + idx * entry_stride + 4);
+        }
+        return is_free;
+    }
+
+    // Decide whether this map's hash table can be rebuilt by us. The hash we
+    // would use must reproduce the bucket the engine stored for EVERY existing
+    // entry. An empty map gives no evidence, so only hashes defined by plain
+    // value (Identity/Int64) are accepted there. Returns KeyHash::None (and a
+    // reason) when the map must not be mutated.
+    static KeyHash verified_key_hash(const uint8_t *sparse_base, int32_t entry_stride, int32_t key_offset,
+                                     ue::FProperty *key_prop, int32_t key_size, std::string &why)
+    {
+        KeyHash kind = key_hash_kind(key_prop, key_size);
+        if (kind == KeyHash::None)
+        {
+            why = "key type has no known engine hash";
+            return KeyHash::None;
+        }
+        const uint8_t *data = *reinterpret_cast<const uint8_t *const *>(sparse_base);
+        int32_t array_num = *reinterpret_cast<const int32_t *>(sparse_base + 8);
+        int32_t hash_size = *reinterpret_cast<const int32_t *>(sparse_base + SET_HASH_SIZE_OFF);
+        if (!data || array_num <= 0 || hash_size <= 0)
+        {
+            // An empty FName map gives no evidence of its own; the caller still
+            // requires the new key's name block to be confirmed elsewhere.
+            return kind;
+        }
+        if ((hash_size & (hash_size - 1)) != 0)
+        {
+            why = "HashSize " + std::to_string(hash_size) + " is not a power of two (layout mismatch)";
+            return KeyHash::None;
+        }
+        std::vector<bool> is_free = sparse_free_slots(sparse_base, entry_stride);
+        int32_t checked = 0;
+        for (int32_t i = 0; i < array_num; i++)
+        {
+            if (is_free[i])
+                continue;
+            const uint8_t *entry = data + i * entry_stride;
+            uint32_t h = compute_key_hash(kind, entry + key_offset, key_size);
+            int32_t stored = *reinterpret_cast<const int32_t *>(entry + entry_stride - 4);
+            if (stored != static_cast<int32_t>(h & static_cast<uint32_t>(hash_size - 1)))
+            {
+                why = "engine bucket of entry " + std::to_string(i) + " does not match the computed hash";
+                return KeyHash::None;
+            }
+            checked++;
+        }
+        if (kind == KeyHash::FNameEntry && hash_size >= 16 && checked >= 4)
+        {
+            std::lock_guard<std::mutex> lk(s_fname_blk_mtx);
+            for (int32_t i = 0; i < array_num; i++)
+                if (!is_free[i])
+                    s_fname_blocks.insert(*reinterpret_cast<const uint32_t *>(data + i * entry_stride + key_offset) >> 16);
+        }
+        logger::log_info("TMAP", "hash verified on %d existing entries (HashSize=%d)", checked, hash_size);
+        return kind;
+    }
 
     // Tracker for hash bucket arrays we allocated (so we can free on re-hash)
     static std::mutex s_hash_mtx;
@@ -171,161 +365,138 @@ namespace lua_tarray
         s_hash_buffers.erase(ptr);
     }
 
-    /// Rebuild the hash table for a TMap/TSet after mutation (Add/Remove).
-    /// Computes key hashes and inserts all valid entries into proper buckets.
-    /// Key hash = first 4 bytes of key data (correct for FName, FGameplayTag, int32, uint32, enum).
-    static void rehash_map(uint8_t *sparse_base, int32_t entry_stride, int32_t key_offset, int32_t key_size)
+    // TBitArray (sparse-array allocation flags) at sparse_base+16:
+    //   +16 InlineData[4] (uint32), +32 SecondaryData ptr, +40 NumBits, +44 MaxBits.
+    // Like TInlineAllocator, the words live in SecondaryData once it is set.
+    static uint32_t *alloc_bit_words(uint8_t *sparse_base)
     {
-        void *data = *reinterpret_cast<void **>(sparse_base);
+        uint32_t *heap = *reinterpret_cast<uint32_t **>(sparse_base + 32);
+        return heap ? heap : reinterpret_cast<uint32_t *>(sparse_base + 16);
+    }
+
+    // Make room for bit `index` (grows to the engine allocator when it passes
+    // the inline 128 bits), set it, and extend NumBits.
+    static bool set_alloc_bit(uint8_t *sparse_base, int32_t index)
+    {
+        int32_t &num_bits = *reinterpret_cast<int32_t *>(sparse_base + 40);
+        int32_t &max_bits = *reinterpret_cast<int32_t *>(sparse_base + 44);
+        uint32_t *&heap = *reinterpret_cast<uint32_t **>(sparse_base + 32);
+        int32_t capacity = heap ? max_bits : 128;
+        if (index >= capacity)
+        {
+            if (!ue_memory::available())
+                return false;
+            int32_t new_cap = capacity;
+            while (new_cap <= index)
+                new_cap *= 2;
+            size_t new_words = static_cast<size_t>(new_cap) / 32;
+            auto *words = static_cast<uint32_t *>(ue_memory::malloc(new_words * 4, 16));
+            if (!words)
+                return false;
+            std::memset(words, 0, new_words * 4);
+            std::memcpy(words, alloc_bit_words(sparse_base), static_cast<size_t>(capacity) / 8);
+            if (heap)
+                ue_memory::free(heap);
+            heap = words;
+            max_bits = new_cap;
+        }
+        else if (!heap && max_bits < 128)
+        {
+            max_bits = 128;
+        }
+        alloc_bit_words(sparse_base)[index / 32] |= (1u << (index % 32));
+        if (index >= num_bits)
+            num_bits = index + 1;
+        return true;
+    }
+
+    static void clear_alloc_bit(uint8_t *sparse_base, int32_t index)
+    {
+        int32_t num_bits = *reinterpret_cast<int32_t *>(sparse_base + 40);
+        if (index >= 0 && index < num_bits)
+            alloc_bit_words(sparse_base)[index / 32] &= ~(1u << (index % 32));
+    }
+
+    // Release the map's heap bucket array (the engine's FMemory allocation or a
+    // previous one of ours) and leave the hash empty.
+    static void release_hash_heap(uint8_t *sparse_base)
+    {
+        void *old_heap = *reinterpret_cast<void **>(sparse_base + SET_HASH_HEAP_OFF);
+        if (old_heap)
+        {
+            if (is_hash_owned(old_heap))
+                unmark_hash_owned(old_heap);
+            ue_memory::free(old_heap);
+        }
+        *reinterpret_cast<void **>(sparse_base + SET_HASH_HEAP_OFF) = nullptr;
+    }
+
+    /// Rebuild the hash table for a TMap/TSet after mutation (Add/Remove).
+    /// `kind` must come from verified_key_hash() for this map. Writes only the
+    /// FScriptSet's own hash fields (+56..+75) and each entry's hash links.
+    static bool rehash_map(uint8_t *sparse_base, int32_t entry_stride, int32_t key_offset, int32_t key_size,
+                           KeyHash kind)
+    {
+        if (kind == KeyHash::None || !ue_memory::available())
+            return false;
+
+        uint8_t *data = *reinterpret_cast<uint8_t **>(sparse_base);
         int32_t array_num = *reinterpret_cast<int32_t *>(sparse_base + 8);
-        int32_t first_free = *reinterpret_cast<int32_t *>(sparse_base + 48);
         int32_t num_free_idx = *reinterpret_cast<int32_t *>(sparse_base + 52);
         if (num_free_idx < 0)
             num_free_idx = 0;
-
         int32_t num_valid = array_num - num_free_idx;
 
-        // Empty map — clear hash table
         if (!data || array_num <= 0 || num_valid <= 0)
         {
-            std::memset(sparse_base + 56, 0, 24);               // zero InlineData + HeapPtr + HashNum + HashMax
-            *reinterpret_cast<int32_t *>(sparse_base + 80) = 0; // HashSize = 0
-            return;
+            release_hash_heap(sparse_base);
+            *reinterpret_cast<int32_t *>(sparse_base + SET_HASH_INLINE_OFF) = -1;
+            *reinterpret_cast<int32_t *>(sparse_base + SET_HASH_SIZE_OFF) = 0;
+            return true;
         }
 
-        // Compute hash size: power-of-2, at least 2x num_valid (UE5 formula)
-        int32_t hash_size;
-        if (num_valid >= 8)
-        {
-            hash_size = 1;
-            while (hash_size < num_valid * 2)
-                hash_size <<= 1;
-        }
-        else if (num_valid >= 4)
-        {
-            hash_size = 8;
-        }
-        else
-        {
-            hash_size = 1;
-        }
-
-        // Build free-index set
-        std::vector<bool> is_free(array_num, false);
-        if (first_free >= 0 && num_free_idx > 0)
-        {
-            int32_t idx = first_free;
-            int32_t safety = num_free_idx + 1;
-            while (idx >= 0 && idx < array_num && safety-- > 0)
-            {
-                is_free[idx] = true;
-                const uint8_t *slot = reinterpret_cast<const uint8_t *>(data) + idx * entry_stride;
-                idx = *reinterpret_cast<const int32_t *>(slot + 4); // NextFreeIndex
-            }
-        }
-
-        // Hash field offsets within each entry
-        int32_t hn_off = entry_stride - 8; // HashNextId
-        int32_t hi_off = entry_stride - 4; // HashIndex
-
-        // Allocate or reuse bucket array
+        int32_t hash_size = ue_hash_bucket_count(num_valid);
         int32_t *buckets = nullptr;
-        bool using_inline = (hash_size <= 1);
-
-        if (using_inline)
+        if (hash_size == 1)
         {
-            // Use inline storage at offset 56 (InlineData[0])
-            buckets = reinterpret_cast<int32_t *>(sparse_base + 56);
+            release_hash_heap(sparse_base);
+            buckets = reinterpret_cast<int32_t *>(sparse_base + SET_HASH_INLINE_OFF);
         }
         else
         {
-            // Free previous hash allocation if ours
-            void *old_heap = *reinterpret_cast<void **>(sparse_base + 64);
-            if (old_heap && is_hash_owned(old_heap))
-            {
-                unmark_hash_owned(old_heap);
-                ue_memory::free(old_heap);
-            }
             buckets = reinterpret_cast<int32_t *>(ue_memory::malloc(hash_size * sizeof(int32_t), 8));
             if (!buckets)
             {
                 logger::log_error("TMAP", "Rehash: malloc failed for %d buckets", hash_size);
-                return;
+                return false;
             }
+            release_hash_heap(sparse_base);
             mark_hash_owned(buckets);
+            *reinterpret_cast<void **>(sparse_base + SET_HASH_HEAP_OFF) = buckets;
         }
-
-        // Initialize all buckets to -1 (empty/invalid FSetElementId)
         for (int32_t i = 0; i < hash_size; i++)
-        {
             buckets[i] = -1;
-        }
 
-        // Insert each valid entry into the hash table
+        std::vector<bool> is_free = sparse_free_slots(sparse_base, entry_stride);
+        const int32_t hn_off = entry_stride - 8; // HashNextId
+        const int32_t hi_off = entry_stride - 4; // HashIndex
         int32_t inserted = 0;
         for (int32_t i = 0; i < array_num; i++)
         {
-            uint8_t *entry = reinterpret_cast<uint8_t *>(data) + i * entry_stride;
-
             if (is_free[i])
-            {
-                // Clear hash fields on free entries
-                *reinterpret_cast<int32_t *>(entry + hn_off) = -1;
-                *reinterpret_cast<int32_t *>(entry + hi_off) = -1;
-                continue;
-            }
-
-            // Compute key hash: first 4 bytes of key data
-            // Correct for FName (ComparisonIndex), FGameplayTag (wraps FName),
-            // int32, uint32, enum values
-            uint32_t key_hash;
-            const uint8_t *key_ptr = entry + key_offset;
-            if (key_size >= 4)
-            {
-                key_hash = *reinterpret_cast<const uint32_t *>(key_ptr);
-            }
-            else if (key_size == 2)
-            {
-                key_hash = *reinterpret_cast<const uint16_t *>(key_ptr);
-            }
-            else
-            {
-                key_hash = *key_ptr;
-            }
-
-            int32_t bucket = static_cast<int32_t>(key_hash & static_cast<uint32_t>(hash_size - 1));
-
-            // Insert at head of bucket chain
-            *reinterpret_cast<int32_t *>(entry + hn_off) = buckets[bucket]; // HashNextId = old head
-            *reinterpret_cast<int32_t *>(entry + hi_off) = bucket;          // HashIndex = our bucket
-            buckets[bucket] = i;                                            // Bucket head = this entry
+                continue; // free slots hold free-list links, not hash links
+            uint8_t *entry = data + i * entry_stride;
+            uint32_t h = compute_key_hash(kind, entry + key_offset, key_size);
+            int32_t bucket = static_cast<int32_t>(h & static_cast<uint32_t>(hash_size - 1));
+            *reinterpret_cast<int32_t *>(entry + hn_off) = buckets[bucket];
+            *reinterpret_cast<int32_t *>(entry + hi_off) = bucket;
+            buckets[bucket] = i;
             inserted++;
         }
-
-        // Write hash allocator fields
-        // UE5 ARM64 layout after sparse array (offset 56):
-        //   +56: InlineData[0] (8 bytes)
-        //   +64: SecondaryHeapPtr (void*, 8 bytes)
-        //   +72: HashNum (int32)
-        //   +76: HashMax (int32)
-        //   +80: HashSize (int32)
-        if (using_inline)
-        {
-            // InlineData[0] already written (buckets pointed to sparse_base+56)
-            *reinterpret_cast<void **>(sparse_base + 64) = nullptr;     // SecondaryHeapPtr = null (using inline)
-            *reinterpret_cast<int32_t *>(sparse_base + 72) = hash_size; // HashNum
-            *reinterpret_cast<int32_t *>(sparse_base + 76) = 1;         // HashMax (inline capacity)
-        }
-        else
-        {
-            // InlineData stays as-is (unused when heap-allocated)
-            *reinterpret_cast<void **>(sparse_base + 64) = reinterpret_cast<void *>(buckets); // SecondaryHeapPtr
-            *reinterpret_cast<int32_t *>(sparse_base + 72) = hash_size;                       // HashNum
-            *reinterpret_cast<int32_t *>(sparse_base + 76) = hash_size;                       // HashMax
-        }
-        *reinterpret_cast<int32_t *>(sparse_base + 80) = hash_size;
+        *reinterpret_cast<int32_t *>(sparse_base + SET_HASH_SIZE_OFF) = hash_size;
 
         logger::log_info("TMAP", "Rehash: %d entries into %d buckets", inserted, hash_size);
+        return true;
     }
 
     // ═══════════════════════════════════════════════════════════════════════
@@ -390,9 +561,9 @@ namespace lua_tarray
 
         case reflection::PropType::NameProperty:
         {
-            int32_t fname_idx = *reinterpret_cast<const int32_t *>(base);
-            // Return plain string for consistency with UObject/UStruct access
-            return sol::make_object(lua, reflection::fname_to_string(fname_idx));
+            // Return plain string for consistency with UObject/UStruct access.
+            // Include the FName number: map keys like MATCH_10 differ only there.
+            return sol::make_object(lua, reflection::fname_to_string(base));
         }
 
         case reflection::PropType::StrProperty:
@@ -630,26 +801,21 @@ namespace lua_tarray
             else if (value.is<sol::table>())
             {
                 // Fill struct from table using reflection
+                // UStruct::Children links only UFunctions in UE5; properties
+                // live in ChildProperties. Walking Children wrote nothing, so a
+                // TMap:Add value table such as {progress = 3} left zeros.
                 ue::UStruct *inner_struct = ue::read_field<ue::UStruct *>(prop, ue::fprop::STRUCT_INNER_STRUCT_OFF());
-                if (inner_struct)
+                if (inner_struct && ue::is_mapped_ptr(inner_struct))
                 {
                     sol::table tbl = value.as<sol::table>();
-                    ue::FField *child = ue::read_field<ue::FField *>(inner_struct, ue::ustruct::CHILDREN_OFF());
-                    while (child)
+                    for (const auto &field : reflection::walk_properties(inner_struct, true))
                     {
-                        int32_t name_idx = ue::ffield_get_name_index(child);
-                        std::string field_name_str = reflection::fname_to_string(name_idx);
-                        const char *field_name = field_name_str.c_str();
-                        if (field_name && field_name_str.length() > 0)
-                        {
-                            sol::object field_val = tbl[field_name];
-                            if (field_val.valid() && field_val != sol::nil)
-                            {
-                                int32_t field_offset = ue::read_field<int32_t>(child, ue::fprop::OFFSET_INTERNAL_OFF());
-                                write_element(base + field_offset, reinterpret_cast<ue::FProperty *>(child), field_val);
-                            }
-                        }
-                        child = ue::read_field<ue::FField *>(child, ue::ffield::NEXT_OFF());
+                        if (field.name.empty() || !field.raw || field.offset < 0 ||
+                            field.offset + field.element_size > elem_size)
+                            continue;
+                        sol::object field_val = tbl[field.name];
+                        if (field_val.valid() && field_val != sol::nil)
+                            write_element(base + field.offset, field.raw, field_val);
                     }
                 }
             }
@@ -1674,28 +1840,40 @@ namespace lua_tarray
             *reinterpret_cast<int32_t*>(b + 48) = -1;  // FirstFreeIndex = -1
             *reinterpret_cast<int32_t*>(b + 52) = 0;   // NumFreeIndices = 0
 
-            // Free our hash bucket allocation if we own it, before zeroing
-            // SecondaryHeapPtr is at offset 64 (NOT 80)
-            void* old_hash = *reinterpret_cast<void**>(b + 64);
-            if (old_hash && is_hash_owned(old_hash)) {
-                unmark_hash_owned(old_hash);
-                ue_memory::free(old_hash);
-            }
-
-            // Zero hash allocator (offset 56-79) + HashSize (offset 80)
-            // Layout: InlineData(8) + SecondaryHeapPtr(8) + HashNum(4) + HashMax(4) = 24 bytes
-            std::memset(b + 56, 0, 24); // zero InlineData + HeapPtr + HashNum + HashMax
-            *reinterpret_cast<int32_t*>(b + 80) = 0; // HashSize = 0
+            // Empty hash: no heap buckets, inline bucket invalid, HashSize 0.
+            // The FScriptSet ends at +80; the owner's next field starts there.
+            release_hash_heap(b);
+            *reinterpret_cast<int32_t*>(b + SET_HASH_INLINE_OFF) = -1;
+            *reinterpret_cast<int32_t*>(b + SET_HASH_SIZE_OFF) = 0;
 
             logger::log_info("TMAP", "Clear: map zeroed"); },
 
-                                  // ── Rehash — rebuild hash table from scratch ─────────────
-                                  // Call after any external mutation or when hash may be stale.
-                                  "Rehash", [](LuaTMap &self)
+                                  // ── VerifyHash — read-only: can this map's hash be reproduced? ──
+                                  // Also confirms name blocks for FName/gameplay-tag keys, which
+                                  // lets Add insert into empty maps of the same key type.
+                                  "VerifyHash", [](LuaTMap &self) -> bool
                                   {
-            if (!self.map_ptr) return;
+            if (!self.map_ptr) return false;
+            std::string why;
+            KeyHash kind = verified_key_hash(reinterpret_cast<const uint8_t*>(self.map_ptr), self.entry_stride,
+                                             self.key_offset, self.key_prop, self.key_size, why);
+            if (kind == KeyHash::None)
+                logger::log_warn("TMAP", "VerifyHash: %s", why.c_str());
+            return kind != KeyHash::None; },
+
+                                  // ── Rehash — rebuild hash table from scratch ─────────────
+                                  // Only for key types whose engine hash is confirmed on this map.
+                                  "Rehash", [](LuaTMap &self) -> bool
+                                  {
+            if (!self.map_ptr) return false;
             uint8_t* b = reinterpret_cast<uint8_t*>(self.map_ptr);
-            rehash_map(b, self.entry_stride, self.key_offset, self.key_size); },
+            std::string why;
+            KeyHash kind = verified_key_hash(b, self.entry_stride, self.key_offset, self.key_prop, self.key_size, why);
+            if (kind == KeyHash::None) {
+                logger::log_warn("TMAP", "Rehash refused: %s", why.c_str());
+                return false;
+            }
+            return rehash_map(b, self.entry_stride, self.key_offset, self.key_size, kind); },
 
                                   // ── Remove — remove entry by key (add to free list) ──────
                                   // Returns true if found and removed.
@@ -1754,6 +1932,16 @@ namespace lua_tarray
                 else if (key_obj.is<double>()) key_str = std::to_string(static_cast<int64_t>(key_obj.as<double>()));
 
                 if (key_str == target_key) {
+                    // The hash must be rebuilt after unlinking; refuse before
+                    // touching anything if this map's hash cannot be reproduced.
+                    std::string why;
+                    KeyHash kind = verified_key_hash(sparse_base, self.entry_stride, self.key_offset,
+                                                     self.key_prop, self.key_size, why);
+                    if (kind == KeyHash::None || !ue_memory::available()) {
+                        logger::log_warn("TMAP", "Remove '%s' refused: %s", target_key.c_str(),
+                                         why.empty() ? "UE allocator unavailable" : why.c_str());
+                        return false;
+                    }
                     // Found it — add to free list
                     // Free element layout: { int32 PrevFreeIndex, int32 NextFreeIndex }
                     // Zero the entry first
@@ -1772,17 +1960,11 @@ namespace lua_tarray
                     *reinterpret_cast<int32_t*>(sparse_base + 48) = i;       // FirstFreeIndex = this slot
                     *reinterpret_cast<int32_t*>(sparse_base + 52) = num_free_idx + 1; // NumFreeIndices++
 
-                    // Clear allocation bit for this index
-                    // TBitArray inline data at offset 16, each uint32 holds 32 bits
-                    int32_t word = i / 32;
-                    int32_t bit  = i % 32;
-                    if (word < 4) { // inline storage (4 uint32s = 128 bits)
-                        uint32_t* bits = reinterpret_cast<uint32_t*>(sparse_base + 16);
-                        bits[word] &= ~(1u << bit);
-                    }
+                    // Clear allocation bit for this index (inline or heap words)
+                    clear_alloc_bit(sparse_base, i);
 
                     // Rebuild hash table after removal
-                    rehash_map(sparse_base, self.entry_stride, self.key_offset, self.key_size);
+                    rehash_map(sparse_base, self.entry_stride, self.key_offset, self.key_size, kind);
 
                     logger::log_info("TMAP", "Remove: '%s' removed at slot %d (hash rebuilt)", target_key.c_str(), i);
                     return true;
@@ -1794,15 +1976,24 @@ namespace lua_tarray
             return false; },
 
                                   // ── Add — insert a new key-value pair into the map ───────
-                                  // Uses free list slot if available, otherwise appends if capacity allows.
-                                  // REQUIRES pre-allocated capacity (ArrayNum < ArrayMax) when no free slots.
-                                  // Does NOT update hash table — Lua-side lookups use linear scan.
-                                  // Returns true if added successfully.
+                                  // Uses a free-list slot if available, otherwise appends (growing the
+                                  // sparse array with the engine allocator). The engine hash is rebuilt,
+                                  // so the map is only touched when its key hash is confirmed on its own
+                                  // entries (see verified_key_hash). An existing key gets its value
+                                  // overwritten instead of a duplicate entry.
+                                  // Returns true if the key is present with the new value afterwards.
                                   "Add", [](sol::this_state ts, LuaTMap &self, sol::object key_lua, sol::object value_lua) -> bool
                                   {
             sol::state_view lua(ts);
             if (!self.map_ptr || !self.key_prop || !self.value_prop) return false;
             if (self.key_size <= 0 || self.value_size <= 0 || self.entry_stride <= 0) return false;
+            if (self.key_offset < 0 || self.value_offset < 0 ||
+                self.key_offset + self.key_size > self.entry_stride - 8 ||
+                self.value_offset + self.value_size > self.entry_stride - 8) {
+                logger::log_warn("TMAP", "Add refused: entry layout key=%d+%d value=%d+%d stride=%d does not fit",
+                                 self.key_offset, self.key_size, self.value_offset, self.value_size, self.entry_stride);
+                return false;
+            }
 
             uint8_t* sparse_base = reinterpret_cast<uint8_t*>(self.map_ptr);
             void* data = *reinterpret_cast<void**>(sparse_base);
@@ -1814,6 +2005,44 @@ namespace lua_tarray
                              self.map_ptr, data, array_num, array_max, first_free, num_free_idx,
                              self.entry_stride, self.key_size, self.value_size);
             if (num_free_idx < 0) num_free_idx = 0;
+
+            // Refuse BEFORE any write when the engine's hash cannot be reproduced:
+            // a wrong bucket makes the engine's own lookups miss the entry.
+            std::string why;
+            KeyHash kind = verified_key_hash(sparse_base, self.entry_stride, self.key_offset,
+                                             self.key_prop, self.key_size, why);
+            if (kind == KeyHash::None || !ue_memory::available()) {
+                logger::log_warn("TMAP", "Add refused: %s", why.empty() ? "UE allocator unavailable" : why.c_str());
+                return false;
+            }
+
+            // Encode the key once; an existing equal key is updated in place.
+            std::vector<uint8_t> key_bytes(self.key_size, 0);
+            write_element(key_bytes.data(), self.key_prop, key_lua);
+            if (kind == KeyHash::FNameEntry) {
+                uint32_t cmp_idx = *reinterpret_cast<const uint32_t*>(key_bytes.data());
+                if (cmp_idx == 0) {
+                    logger::log_warn("TMAP", "Add refused: key did not encode to a name");
+                    return false;
+                }
+                if (!fname_block_confirmed(cmp_idx)) {
+                    logger::log_warn("TMAP", "Add refused: name block %u of the key has no confirmed hash yet "
+                                     "(VerifyHash a populated map of the same key type first)", cmp_idx >> 16);
+                    return false;
+                }
+            }
+            if (data && array_num > 0) {
+                std::vector<bool> is_free = sparse_free_slots(sparse_base, self.entry_stride);
+                for (int32_t i = 0; i < array_num; i++) {
+                    if (is_free[i]) continue;
+                    uint8_t* entry = reinterpret_cast<uint8_t*>(data) + i * self.entry_stride;
+                    if (std::memcmp(entry + self.key_offset, key_bytes.data(), self.key_size) == 0) {
+                        write_element(entry + self.value_offset, self.value_prop, value_lua);
+                        logger::log_info("TMAP", "Add: key already at slot %d, value updated", i);
+                        return true;
+                    }
+                }
+            }
 
             int32_t slot = -1;
 
@@ -1836,32 +2065,18 @@ namespace lua_tarray
                 }
 
                 // Set allocation bit (was cleared during Remove)
-                int32_t word = slot / 32;
-                int32_t bit  = slot % 32;
-                if (word < 4) {
-                    uint32_t* bits = reinterpret_cast<uint32_t*>(sparse_base + 16);
-                    bits[word] |= (1u << bit);
-                }
+                set_alloc_bit(sparse_base, slot);
 
                 logger::log_info("TMAP", "Add: reusing free slot %d (remaining free=%d)", slot, num_free_idx - 1);
             }
             else if (data && array_num < array_max) {
                 // Append to end — there's capacity
                 slot = array_num;
+                if (!set_alloc_bit(sparse_base, slot)) {
+                    logger::log_error("TMAP", "Add: allocation-bit growth failed for slot %d", slot);
+                    return false;
+                }
                 *reinterpret_cast<int32_t*>(sparse_base + 8) = array_num + 1; // ArrayNum++
-
-                // Set allocation bit
-                int32_t word = slot / 32;
-                int32_t bit  = slot % 32;
-                if (word < 4) {
-                    uint32_t* bits = reinterpret_cast<uint32_t*>(sparse_base + 16);
-                    bits[word] |= (1u << bit);
-                }
-                // Update NumBits if needed
-                int32_t num_bits = *reinterpret_cast<int32_t*>(sparse_base + 40);
-                if (slot >= num_bits) {
-                    *reinterpret_cast<int32_t*>(sparse_base + 40) = slot + 1;
-                }
 
                 logger::log_info("TMAP", "Add: appending at slot %d (num=%d, max=%d)", slot, array_num + 1, array_max);
             }
@@ -1875,28 +2090,15 @@ namespace lua_tarray
                                       self.entry_stride, new_max, array_num, array_max);
                     return false;
                 }
+                slot = array_num;
+                if (!set_alloc_bit(sparse_base, slot)) {
+                    logger::log_error("TMAP", "Add: allocation-bit growth failed for slot %d", slot);
+                    return false; // the grown buffer stays ours; the map still points at its old one
+                }
                 data = new_data;
                 *reinterpret_cast<void **>(sparse_base) = new_data;
                 *reinterpret_cast<int32_t *>(sparse_base + 12) = new_max;
-                // TBitArray inline storage covers 128 entries (16 InlineData bytes).
-                // If MaxBits is below new_max, initialize it to 128 (inline capacity).
-                if (*reinterpret_cast<int32_t *>(sparse_base + 44) < new_max && new_max <= 128)
-                    *reinterpret_cast<int32_t *>(sparse_base + 44) = 128;
-                slot = array_num;
                 *reinterpret_cast<int32_t *>(sparse_base + 8) = array_num + 1;
-                {
-                    int32_t word = slot / 32;
-                    int32_t bit  = slot % 32;
-                    if (word < 4) {
-                        uint32_t *bits = reinterpret_cast<uint32_t *>(sparse_base + 16);
-                        bits[word] |= (1u << bit);
-                    }
-                }
-                {
-                    int32_t num_bits = *reinterpret_cast<int32_t *>(sparse_base + 40);
-                    if (slot >= num_bits)
-                        *reinterpret_cast<int32_t *>(sparse_base + 40) = slot + 1;
-                }
                 logger::log_info("TMAP", "Add: grew sparse array to max=%d, using slot=%d (was num=%d max=%d)",
                                  new_max, slot, array_num, array_max);
             }
@@ -1905,12 +2107,15 @@ namespace lua_tarray
             uint8_t* entry = reinterpret_cast<uint8_t*>(data) + slot * self.entry_stride;
             logger::log_info("TMAP", "Add write: entry=%p slot=%d", entry, slot);
             std::memset(entry, 0, self.entry_stride);
-            write_element(entry + self.key_offset, self.key_prop, key_lua);
+            std::memcpy(entry + self.key_offset, key_bytes.data(), self.key_size);
             write_element(entry + self.value_offset, self.value_prop, value_lua);
 
             // Rebuild hash table so UE engine can find the new entry
             logger::log_info("TMAP", "Add rehash: map=%p slot=%d", sparse_base, slot);
-            rehash_map(sparse_base, self.entry_stride, self.key_offset, self.key_size);
+            if (!rehash_map(sparse_base, self.entry_stride, self.key_offset, self.key_size, kind)) {
+                logger::log_error("TMAP", "Add: rehash failed after writing slot %d", slot);
+                return false;
+            }
 
             logger::log_info("TMAP", "Add: key+value written at slot %d (hash rebuilt)", slot);
             return true; });

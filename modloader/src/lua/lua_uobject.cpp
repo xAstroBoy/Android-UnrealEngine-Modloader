@@ -68,6 +68,11 @@ namespace lua_uobject
     // re-enters (hook callbacks / queued game-thread work invoking Call/CallRaw).
     // Nested setjmp would overwrite the outer frame, causing later longjmp to
     // jump into stale stack state.
+    // Arm `guard` and set the recovery point in the CALLING function's frame,
+    // which stays alive for the whole guarded ProcessEvent call. Use as
+    //   if (PE_GUARD_CHECKPOINT(guard) != 0) { ...recovered... }
+#define PE_GUARD_CHECKPOINT(guard) ((guard).arm(), sigsetjmp(g_call_ufunction_jmp, 1))
+
     struct ScopedPeCrashGuard
     {
         int prev_depth = 0;
@@ -87,11 +92,14 @@ namespace lua_uobject
             g_call_ufunction_fault_addr = 0;
         }
 
-        int checkpoint()
-        {
-            armed = true;
-            return sigsetjmp(g_call_ufunction_jmp, 1);
-        }
+        // Mark the guard armed. The sigsetjmp itself MUST be written in the
+        // caller's frame (see PE_GUARD_CHECKPOINT): a sigsetjmp inside a member
+        // function that returns saves a frame that is dead by the time a fault
+        // jumps back — the epilogue then reloads a return address from stack
+        // memory ProcessEvent has since overwritten and "returns" into the
+        // stack (seen: SetPerkLevelOnTable fault -> pc = a stack address,
+        // re-faulting into the same buffer 2000+ times and hanging the game).
+        void arm() { armed = true; }
 
         void restore()
         {
@@ -1188,7 +1196,7 @@ namespace lua_uobject
 
         // Crash guard — if ProcessEvent crashes, recover instead of killing game
         ScopedPeCrashGuard pe_guard;
-        int pe_crash_sig = pe_guard.checkpoint();
+        int pe_crash_sig = PE_GUARD_CHECKPOINT(pe_guard);
         if (pe_crash_sig != 0)
         {
             ue::write_field(item.func, ue::ufunc::FUNCTION_FLAGS_OFF(), saved_func_flags);
@@ -2427,7 +2435,7 @@ namespace lua_uobject
             // and ALL subsequent calls to this UFunction will also crash.
             uint32_t saved_flags = ue::ufunc_get_flags(func);
             ScopedPeCrashGuard pe_guard;
-            int pe_crash_sig = pe_guard.checkpoint();
+            int pe_crash_sig = PE_GUARD_CHECKPOINT(pe_guard);
             if (pe_crash_sig != 0)
             {
                 // Restore FunctionFlags even on crash — prevents cascade failures
@@ -3099,7 +3107,7 @@ namespace lua_uobject
 
         // sigsetjmp crash guard — catches SIGSEGV inside ProcessEvent
         ScopedPeCrashGuard pe_guard;
-        int pe_crash_sig = pe_guard.checkpoint();
+        int pe_crash_sig = PE_GUARD_CHECKPOINT(pe_guard);
         if (pe_crash_sig != 0)
         {
             // Restore FunctionFlags — ProcessEvent modifies them internally;
@@ -3950,7 +3958,7 @@ namespace lua_uobject
         prepare_pe_crash_context("CallRaw", obj, func, class_name, func_name,
                                  params_buf.data(), params_buf.size(), &raw_diag_meta);
         ScopedPeCrashGuard pe_guard;
-        int pe_crash_sig = pe_guard.checkpoint();
+        int pe_crash_sig = PE_GUARD_CHECKPOINT(pe_guard);
         if (pe_crash_sig != 0)
         {
             ue::write_field(func, ue::ufunc::FUNCTION_FLAGS_OFF(), saved_func_flags);

@@ -142,6 +142,13 @@ namespace reflection
     // Resolve an FName index to a string
     std::string fname_to_string(int32_t index);
 
+    // Resolve a full FName {ComparisonIndex, Number}, including the "_N" suffix
+    // that UE stores in Number. Use these for FName values read from memory
+    // (NameProperty, gameplay tags, map keys); the index-only form above is for
+    // class/field names, which never carry a number.
+    std::string fname_to_string(int32_t index, int32_t number);
+    std::string fname_to_string(const void *fname);
+
     // Resolve a string to an FName comparison index (reverse lookup, cached)
     int32_t fname_string_to_index(const std::string &name);
 

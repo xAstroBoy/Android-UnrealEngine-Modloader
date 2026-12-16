@@ -1397,6 +1397,25 @@ local function max_save_data()
     pcall(function()
         local tmap = profile.TableProgress.TableProgressMap
         local count = 0
+        -- Tables never played have no entry yet (seen: 150/151/152). The key is
+        -- the int32 PitID, so TMap:Add can rebuild the engine hash exactly; it
+        -- refuses (no write) if the hash cannot be confirmed on the map.
+        local have = {}
+        tmap:ForEach(function(key) have[tonumber(tostring(key))] = true end)
+        local added, refused = 0, 0
+        for _, id in ipairs(TABLE_IDS()) do
+            if not have[id] then
+                local ok, res = pcall(function()
+                    return tmap:Add(id, {ReceivedTableProgressLevel = 7,
+                                         ReceivedTableXp = 99999, SeenTableXp = 99999})
+                end)
+                if ok and res then added = added + 1; save_dirty = true
+                else refused = refused + 1 end
+            end
+        end
+        if added + refused > 0 then
+            Log(TAG .. ": Table Progress: " .. added .. " missing tables added, " .. refused .. " refused")
+        end
         tmap:ForEach(function(key, val)
             pcall(function()
                 if (tonumber(val.ReceivedTableProgressLevel) or 0) < 7 then
@@ -1739,6 +1758,18 @@ local function run_championship_batch()
         end)
     end)
     Log(TAG .. ": Batch: " .. lpCount .. " league save entries indexed")
+    -- Read-only: confirm the loader reproduces the engine's gameplay-tag hash
+    -- on the populated maps. This is what allows Add into a league whose
+    -- MatchProgress is still empty; without it every Add is refused unchanged.
+    local verified = 0
+    pcall(function() if leagueProgressMap:VerifyHash() then verified = verified + 1 end end)
+    leagueProgressMap:ForEach(function(_, lVal)
+        pcall(function()
+            local m = lVal.MatchProgress
+            if m and m:Num() >= 4 and m:VerifyHash() then verified = verified + 1 end
+        end)
+    end)
+    Log(TAG .. ": Batch: gameplay-tag hash confirmed on " .. verified .. " maps")
 
     local total_matches = 0
     local added_matches = 0
@@ -1789,36 +1820,36 @@ local function run_championship_batch()
                 if not matchID then goto next_match end
                 total_matches = total_matches + 1
 
-                local matchTag = nil
-                pcall(function() matchTag = matchID.TagName end)
-                if matchTag and savedMatchByTag[matchTag] then
-                    -- Already present. The final sweep updates its value; Add
-                    -- would create a duplicate and attempt needless allocation.
-                elseif lVal and not add_unavailable then
-                    -- Direct TMap write: {Score=int64, progress=int32}
-                    -- TMap::Add grows via UE allocator when needed (empty TMap supported).
-                local ok, added = pcall(function()
-                        local mmap = lVal.MatchProgress
-                        if mmap then
-                        return mmap:Add(matchID, {Score = 999999999, progress = 3})
-                        end
-                    return false
-                    end)
-                if ok and added then
-                    added_matches = added_matches + 1
-                    save_dirty = true
-                    if matchTag then savedMatchByTag[matchTag] = true end
+                -- Ask the game, not the tag text: tags such as MATCH_10..MATCH_18
+                -- differ only in the FName number, so a string lookup treated 8
+                -- matches per league as saved (Gearbox/WMS_Vol11 stuck at 30/54).
+                local progress = nil
+                pcall(function() progress = tonumber(chm:Call("GetMatchProgress", matchID).progress) end)
+                if progress and progress >= 3 then
+                    -- Complete. The final sweep below still maxes its score.
                 else
-                    fail_matches = fail_matches + 1
-                    -- Empty maps require UE allocation. Once the first grow
-                    -- fails, the other missing entries cannot succeed in this
-                    -- process either; avoid repeating the expensive attempt.
-                    add_unavailable = true
-                end
-                elseif lVal then
-                    fail_matches = fail_matches + 1
-                else
-                    no_lp_count = no_lp_count + 1
+                    -- Write the save map directly (SetMatchProgress fires UI code
+                    -- that faults). The key is the match's own FGameplayTag bytes;
+                    -- the loader refuses the Add unless it reproduces the engine's
+                    -- bucket for every existing entry, so a refused Add leaves the
+                    -- map untouched.
+                    local mmap = nil
+                    if lVal then pcall(function() mmap = lVal.MatchProgress end) end
+                    local ok = false
+                    if mmap then
+                        ok = pcall(function()
+                            ok = mmap:Add(matchID, { progress = 3, Score = 999999999 })
+                        end) and ok
+                    end
+                    local after = nil
+                    pcall(function() after = tonumber(chm:Call("GetMatchProgress", matchID).progress) end)
+                    if ok and after and after >= 3 then
+                        added_matches = added_matches + 1
+                        save_dirty = true
+                    else
+                        if not mmap then no_lp_count = no_lp_count + 1 end
+                        fail_matches = fail_matches + 1
+                    end
                 end
                 ::next_match::
             end
@@ -1996,7 +2027,11 @@ main_poll_handle = LoopAsync(5000, function()
         end
         if wallCount == 0 then next_wall_probe_at = os.time() + 30 end
         local slotCount = count_registered_slots()
-        if wallCount >= 30 and slotCount >= 100 and slotCount == previousSlotCount then
+        -- Save data (masteries, table levels, campaign) does not need the hub's
+        -- trophy wall: gating on it left every save phase unrun whenever the
+        -- wall was not reported (wall=0 for a whole session). A settled slot
+        -- registry is enough; the wall still gates the trophy phases below.
+        if slotCount >= 100 and slotCount == previousSlotCount then
             initialReadyPolls = initialReadyPolls + 1
         else
             initialReadyPolls = 0

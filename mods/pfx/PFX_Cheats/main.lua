@@ -438,7 +438,8 @@ local function collect_live_balls()
         for _, b in ipairs(live_balls_cache.list) do
             if is_live(b) then alive[#alive + 1] = b end
         end
-        if #alive > 0 then return alive end
+        -- An empty result is cached too: a miss is the expensive lookup.
+        if #alive > 0 or #live_balls_cache.list == 0 then return alive end
     end
     local out = {}
     local seen = {}
@@ -927,8 +928,12 @@ local function start_big_ball_loop()
             big_ball_loop_on = false
             return true
         end
-        pcall(function() apply_ball_radius(BIG_BALL_SCALE) end)
-        pcall(function() apply_ball_visual(BIG_BALL_SCALE) end)
+        -- No sim balls (hub, loading): skip the visual pass. Its FindAllOf of a
+        -- class that is not loaded walks the whole object array (~300 ms).
+        local ok, n = pcall(apply_ball_radius, BIG_BALL_SCALE)
+        if ok and n and n > 0 then
+            pcall(function() apply_ball_visual(BIG_BALL_SCALE) end)
+        end
         return false
     end)
 end
@@ -940,7 +945,8 @@ local function apply_big_ball()
     local radius_n = apply_ball_radius(target_scale)
 
     -- 2) VISUAL: scale the ball's mesh components (the actor scale is re-synced).
-    local ok_count = apply_ball_visual(target_scale)
+    -- Only with sim balls present: off-table the ball class lookup is a full scan.
+    local ok_count = radius_n > 0 and apply_ball_visual(target_scale) or 0
 
     stats.big_ball_applies = stats.big_ball_applies + radius_n
     if radius_n > 0 then

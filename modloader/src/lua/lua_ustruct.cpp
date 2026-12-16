@@ -218,8 +218,7 @@ namespace lua_ustruct
 
         case reflection::PropType::NameProperty:
         {
-            int32_t fname_idx = *reinterpret_cast<const int32_t *>(ptr);
-            return sol::make_object(lua, reflection::fname_to_string(fname_idx));
+            return sol::make_object(lua, reflection::fname_to_string(ptr));
         }
 
         case reflection::PropType::StrProperty:

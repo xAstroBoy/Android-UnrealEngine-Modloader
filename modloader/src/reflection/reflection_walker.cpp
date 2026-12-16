@@ -330,6 +330,27 @@ namespace reflection
         return std::string(chars, length);
     }
 
+    // A full FName is {ComparisonIndex, Number}. The pool stores only the base
+    // text; Number > 0 means the name ends in "_<Number-1>". UE splits only a
+    // suffix without a leading zero, so "MATCH_01" is pooled whole while
+    // "MATCH_10" is pooled as "MATCH" with Number 11. Dropping Number makes
+    // distinct names (gameplay tags, map keys) compare equal.
+    std::string fname_to_string(int32_t index, int32_t number)
+    {
+        std::string base = fname_to_string(index);
+        if (number <= 0 || base.empty())
+            return base;
+        return base + "_" + std::to_string(number - 1);
+    }
+
+    std::string fname_to_string(const void *fname)
+    {
+        if (!fname || !is_readable_ptr(fname))
+            return "";
+        const int32_t *raw = reinterpret_cast<const int32_t *>(fname);
+        return fname_to_string(raw[0], raw[1]);
+    }
+
     // ═══ Walk ALL FNamePool entries by traversing blocks sequentially ════════
     // This is the CORRECT way to enumerate all FNames.
     // Sequential index iteration (0,1,2,3...) is WRONG because FName
