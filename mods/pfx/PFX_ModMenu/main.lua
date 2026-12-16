@@ -556,6 +556,7 @@ local function sync_switcher_widget(idx, widget)
             pcall(function() os:Set("SelectedIndex", target) end)
         end
         pcall(function() btn:Set("SelectedOptionIndex", target) end)
+        pcall(function() btn:Set("SelectedButtonIndex", target) end)
         pcall(function() btn:Call("UpdateSelection") end)
     end)
     if key ~= 0 and key ~= "" then syncing_guard[key] = nil end
@@ -786,25 +787,27 @@ local function build_mod_panel_on(w)
             end
 
         elseif a.toggle then
-            -- WBP_OptionsEntry_C Type=0 — the game's own Off/On checkbox row (every
-            -- native on/off setting on PFX VR 1.13 is Type=0 with Options [Off, On];
-            -- Type=1 is the carousel and our Type=1 rows rendered with the switcher
-            -- Hidden = label only, no checkbox). Configure BEFORE AddChild so
-            -- PreConstruct lays out the right sub-widgets. The class default
-            -- Options are already [Off, On].
+            -- WBP_OptionsEntry_C Type=1 — the original < Off / On > switcher row.
+            -- WBP_Switcher.UpdateText sets the switcher Hidden while its Options
+            -- are empty (at construct) and never makes it Visible again, so the
+            -- row rendered label-only. SetupEntry fills Options natively from the
+            -- entry's class default [Off, On] (a Lua table -> TArray<FText>
+            -- SetOptions does not marshal), then we force the switcher Visible.
             local entry = nil
             pcall(function() entry = CreateWidget("WBP_OptionsEntry_C", pc) end)
             if is_live(entry) then
                 local init_idx = action_toggle_state(idx) and 1 or 0
-                pcall(function() entry:Set("Type", 0) end)
+                pcall(function() entry:Set("Type", 1) end)
                 pcall(function() entry:Set("Title", get_action_label(idx)) end)
-                pcall(function() entry:Set("SelectedOptionIndex", init_idx) end)
                 pcall(function() llc:Call("AddChild", entry) end)
                 pcall(function() entry:Call("SetupEntry") end)
-                pcall(function() entry:Call("PreInitButtons") end)
                 pcall(function() entry:Set("SelectedOptionIndex", init_idx) end)
-                pcall(function() entry:Call("UpdateSelection") end)
                 reg_widget(entry, idx)
+                sync_switcher_widget(idx, entry)
+                pcall(function()
+                    local os = entry:Get("OptionSwitcher")
+                    if is_live(os) then os:Call("SetVisibility", 0) end
+                end)
             else
                 Log(TAG .. ": build: CreateWidget WBP_OptionsEntry_C failed for " .. a.id)
             end
@@ -1161,8 +1164,25 @@ for _, fn_name in ipairs({ "ApplySettingValueInt", "ApplySettingValueFloat", "Ap
     end)
 end
 
+-- Type=0 rows are a pair of WBP_Button_Default_C (Buttons[1]="Off",
+-- Buttons[2]="On"); HandleButtonClicked(Widget) receives the clicked button
+-- and the row's state is SelectedButtonIndex (SelectedOptionIndex is the
+-- Type=1 carousel field and never changes here).
+local function clicked_button_index(entry, widget_param)
+    local waddr = widget_address(widget_param)
+    if waddr == 0 then return nil end
+    local found = nil
+    pcall(function()
+        local buttons = entry:Get("Buttons")
+        for i = 1, #buttons do
+            if widget_address(buttons[i]) == waddr then found = i - 1; break end
+        end
+    end)
+    return found
+end
+
 pcall(function()
-    RegisterHook("WBP_OptionsEntry_C:HandleButtonClicked", function(ctx)
+    RegisterHook("WBP_OptionsEntry_C:HandleButtonClicked", function(ctx, widget_param)
         local addr = widget_address(ctx)
         local nm = ctx_name(ctx)
         if syncing_guard[addr ~= 0 and addr or nm] then return end
@@ -1170,9 +1190,13 @@ pcall(function()
         local a = idx and ACTIONS[idx]
         if not (a and a.toggle) then return end
         local entry = ctx_obj(ctx)
-        local opt_idx = 0
-        pcall(function() opt_idx = tonumber(entry:Get("SelectedOptionIndex")) or 0 end)
-        local new_state = (opt_idx == 1)
+        local btn_idx = clicked_button_index(entry, widget_param)
+        local new_state
+        if btn_idx ~= nil then
+            new_state = (btn_idx == 1)
+        else
+            new_state = not action_toggle_state(idx)
+        end
         if new_state ~= action_toggle_state(idx) then
             click_stats.actions = click_stats.actions + 1
             click_stats.last_id, click_stats.last_src = a.id, "checkbox"
