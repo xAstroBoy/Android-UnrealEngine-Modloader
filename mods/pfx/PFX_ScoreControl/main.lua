@@ -280,17 +280,47 @@ local function zen_total()
   if not key then return nil end
   return MemReadU64(ST.sb + SB_TOTAL) ~ key
 end
+-- add_wrap(a1, s64 points, src*, flags) = add_core(*(a1+OFF), points, src, flags)
+-- with its own X8 result buffer. add_core applies the multiplier, updates the
+-- encoded total AND notifies every score listener (DMD / HUD), so the display
+-- moves — a raw total write does not. OFF moved 0x5A8 -> 0x5C8 on 1.13: decode it
+-- from the wrapper's own `ldr x0, [x0, #imm]` instead of hard-coding it.
+local function wrap_sb_offset(wrap)
+  for i = 0, 15 do
+    local ins = MemReadU32(wrap + i * 4)
+    -- LDR Xt, [Xn, #imm12*8] with Rt = 0 and Rn = 0
+    if (ins & 0xFFC003FF) == 0xF9400000 then
+      local off = ((ins >> 10) & 0xFFF) * 8
+      if off > 0 then return off end
+    end
+  end
+  return nil
+end
 local function zen_add(amount)
   if not heap(ST.sb) then return false, "no ScoreBoard yet — score once" end
   local key = zen_total() and zen_key()
   if not key then return false, "Zen score layout unverified for this build" end
+  local addwrap = resolve("add_wrap")
+  local sboff = addwrap and addwrap ~= 0 and wrap_sb_offset(addwrap)
+  if not sboff then return false, "Zen score function unresolved for this build" end
+  if not ensure_buf() then return false, "buf alloc failed" end
+  if sboff + 8 > 2048 then return false, "Zen wrapper offset out of range" end
+  if not ST.src or ST.src == 0 then                       -- zeroed "score source" for listeners
+    local p; pcall(function() p = CallNativeBySymbol("calloc", "ppp", 1, 512) end)
+    ST.src = p and ((type(p) == "number") and p or PtrToInt(p)) or 0
+    if ST.src == 0 then return false, "src alloc failed" end
+  end
   unharden()
   local before = MemReadU64(ST.sb + SB_TOTAL) ~ key
-  local nv = before + amount
-  if nv < 0 then nv = 0 end
-  MemWriteU64(ST.sb + SB_TOTAL, nv ~ key)
+  for i = 0, 2047, 8 do MemWriteU64(ST.bufr + i, 0) end
+  MemWriteU64(ST.bufr + sboff, ST.sb)                   -- fake a1 -> ScoreBoard
+  local ok = pcall(function()
+    -- points must be a full s64 in X1: pass as 'p' (an 'i' leaves X1's top half undefined)
+    CallNative(IntToPtr(addwrap), "vpppp", IntToPtr(ST.buf), IntToPtr(amount),
+               IntToPtr(ST.src), IntToPtr(0))
+  end)
   local after = zen_total() or before
-  return after == nv, string.format("ZEN %s%d | %d -> %d", amount >= 0 and "+" or "", amount, before, after)
+  return ok and after ~= before, string.format("ZEN %s%d | %d -> %d", amount >= 0 and "+" or "", amount, before, after)
   --[[
   local addwrap = resolve("add_wrap")
   if not addwrap or addwrap == 0 then return false, "Zen score function unresolved for this build" end
