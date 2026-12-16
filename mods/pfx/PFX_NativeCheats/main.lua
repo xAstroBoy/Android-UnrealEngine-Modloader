@@ -6,9 +6,9 @@
 --
 -- Hierarchy (all reflected):
 --   CheatManager (UE base)
---     └─ YUPCheatManager  → ToggleROMDebug()
---         └─ PFXCheatManager → 40+ PFXDebug_* functions
---             └─ BP_CheatManager_C → 20+ PFXDEBUG_* blueprint functions
+--     ├─ YUPCheatManager  → ToggleROMDebug() (separate table manager)
+--     └─ PFXCheatManager → PFXDebug_* functions
+--         └─ BP_CheatManager_C → PFXDEBUG_* blueprint functions
 --
 -- CheatManager lives on PlayerController at offset 0x0400.
 -- If not created yet, we call EnableCheats() to instantiate it.
@@ -31,6 +31,10 @@ end
 -- CHEAT MANAGER ACQUISITION
 -- ============================================================================
 local cm_cache = nil
+local cm_cache_owner = nil
+local cm_init_pending = false
+local cm_pending_owner = nil
+local cm_init_attempts = 0
 
 -- Force-enable cheats on GameMode so EnableCheats() works in shipping builds
 local function force_enable_cheats_flag()
@@ -51,29 +55,8 @@ local function force_enable_cheats_flag()
 end
 
 local function get_cheat_manager()
-    if cm_cache and is_live(cm_cache) then return cm_cache end
-    cm_cache = nil
-
-    -- Step 1: Try FindFirstOf for existing CheatManager instances
-    pcall(function()
-        local cm = FindFirstOf("BP_CheatManager_C")
-        if is_live(cm) then cm_cache = cm end
-    end)
-    if cm_cache then return cm_cache end
-
-    pcall(function()
-        local cm = FindFirstOf("PFXCheatManager")
-        if is_live(cm) then cm_cache = cm end
-    end)
-    if cm_cache then return cm_cache end
-
-    pcall(function()
-        local cm = FindFirstOf("YUPCheatManager")
-        if is_live(cm) then cm_cache = cm end
-    end)
-    if cm_cache then return cm_cache end
-
-    -- Step 2: Try via PlayerController.CheatManager property
+    -- Use only the manager attached to the active controller. A loose
+    -- YUPCheatManager belongs to a different subclass and may be stale.
     local pc = nil
     pcall(function()
         pc = FindFirstOf("BP_PlayerController_C")
@@ -81,14 +64,22 @@ local function get_cheat_manager()
         if not is_live(pc) then pc = FindFirstOf("PlayerController") end
     end)
     if is_live(pc) then
+        local owner = pc:GetFullName()
+        if cm_cache_owner == owner and is_live(cm_cache) then return cm_cache end
+        cm_cache, cm_cache_owner = nil, nil
+        if cm_pending_owner and cm_pending_owner ~= owner then
+            cm_init_pending = false
+            cm_pending_owner = nil
+            cm_init_attempts = 0
+        end
         pcall(function()
             local cm = pc:Get("CheatManager")
-            if is_live(cm) then cm_cache = cm end
+            if is_live(cm) then cm_cache, cm_cache_owner = cm, owner end
         end)
         if cm_cache then return cm_cache end
     end
 
-    -- Step 3: Force bCheatsEnabled + EnableCheats
+    -- Step 3: Shipping builds commonly compile EnableCheats to a no-op.
     if is_live(pc) then
         Log(TAG .. ": No CheatManager found — forcing cheats enabled...")
         force_enable_cheats_flag()
@@ -96,62 +87,61 @@ local function get_cheat_manager()
         pcall(function()
             local cm = pc:Get("CheatManager")
             if is_live(cm) then
-                cm_cache = cm
+                cm_cache, cm_cache_owner = cm, owner
                 Log(TAG .. ": CheatManager via EnableCheats: " .. cm:GetFullName())
             end
         end)
         if cm_cache then return cm_cache end
     end
 
-    -- Step 4: Manual ConstructObject with BP_CheatManager_C class
-    if is_live(pc) then
-        Log(TAG .. ": EnableCheats failed — trying ConstructObject...")
-        -- Try BP_CheatManager_C first (most-derived, has all PFXDEBUG_ functions)
-        pcall(function()
-            local cls = FindClass("BP_CheatManager_C")
-            if cls then
-                local cm = ConstructObject(cls, pc)
-                if is_live(cm) then
-                    pc:Set("CheatManager", cm)
-                    cm_cache = cm
-                    Log(TAG .. ": CheatManager via ConstructObject(BP_CheatManager_C): " .. cm:GetFullName())
+    -- Constructing UObjects on the game thread can deadlock while async assets
+    -- load. The native helper uses the controller's configured CheatClass and
+    -- attaches/initializes the resulting manager asynchronously.
+    if is_live(pc) and not cm_init_pending and cm_init_attempts < 2
+       and type(EnableCheatsAsync) == "function" then
+        local ok, queued = pcall(EnableCheatsAsync, pc)
+        if ok and queued then
+            cm_init_pending = true
+            cm_pending_owner = pc:GetFullName()
+            cm_init_attempts = cm_init_attempts + 1
+            local queued_owner = cm_pending_owner
+            ExecuteWithDelay(10000, function()
+                if cm_pending_owner ~= queued_owner then return end
+                local attached = nil
+                pcall(function() attached = pc:Get("CheatManager") end)
+                if not is_live(attached) then
+                    cm_init_pending = false
+                    Log(TAG .. ": CheatManager creation timed out; retry permitted")
                 end
-            end
-        end)
-        if cm_cache then return cm_cache end
-
-        -- Fallback: PFXCheatManager (C++ class, has PFXDebug_ functions)
-        pcall(function()
-            local cls = FindClass("PFXCheatManager")
-            if cls then
-                local cm = ConstructObject(cls, pc)
-                if is_live(cm) then
-                    pc:Set("CheatManager", cm)
-                    cm_cache = cm
-                    Log(TAG .. ": CheatManager via ConstructObject(PFXCheatManager): " .. cm:GetFullName())
-                end
-            end
-        end)
-        if cm_cache then return cm_cache end
-
-        -- Last fallback: YUPCheatManager
-        pcall(function()
-            local cls = FindClass("YUPCheatManager")
-            if cls then
-                local cm = ConstructObject(cls, pc)
-                if is_live(cm) then
-                    pc:Set("CheatManager", cm)
-                    cm_cache = cm
-                    Log(TAG .. ": CheatManager via ConstructObject(YUPCheatManager): " .. cm:GetFullName())
-                end
-            end
-        end)
+            end)
+            Log(TAG .. ": CheatManager creation queued for " .. pc:GetName())
+        end
     end
-
-    if not cm_cache then
-        Log(TAG .. ": FAILED to create CheatManager by any method")
-    end
+    cm_cache, cm_cache_owner = nil, nil
     return cm_cache
+end
+
+-- Prime the manager after the hub controller exists, so the first user action
+-- can run immediately. The bounded retry handles both boot and hot reload.
+local cm_warmup_attempts = 0
+local function warmup_cheat_manager()
+    if get_cheat_manager() then return end
+    cm_warmup_attempts = cm_warmup_attempts + 1
+    if cm_warmup_attempts < 20 then
+        ExecuteWithDelay(1000, warmup_cheat_manager)
+    end
+end
+ExecuteWithDelay(1000, warmup_cheat_manager)
+
+-- Status reads must never instantiate engine objects or call EnableCheats.
+-- Those operations belong only to an explicit cheat action.
+local function peek_cheat_manager()
+    if cm_cache and is_live(cm_cache) then return cm_cache end
+    local pc = FindFirstOf("BP_PlayerController_C")
+    if not is_live(pc) then return nil end
+    local cm = nil
+    pcall(function() cm = pc:Get("CheatManager") end)
+    return is_live(cm) and cm or nil
 end
 
 -- ============================================================================
@@ -171,14 +161,14 @@ local function get_game_subsystem()
 end
 
 local function get_game_handler()
-    if yup_cache.gh and is_live(yup_cache.gh) then return yup_cache.gh end
     pcall(function()
         local gs = get_game_subsystem()
         if gs then
-            yup_cache.gh = gs:Call("GetGameHandler")
+            local current = gs:Call("GetGameHandler")
+            yup_cache.gh = is_live(current) and current or nil
         end
     end)
-    if not yup_cache.gh then
+    if not is_live(yup_cache.gh) then
         pcall(function()
             local gh = FindFirstOf("PFXGameHandler")
             if is_live(gh) then yup_cache.gh = gh end
@@ -204,21 +194,25 @@ local function get_game_info()
 end
 
 local function get_game_result()
-    if yup_cache.gr and is_live(yup_cache.gr) then return yup_cache.gr end
     pcall(function()
         local gh = get_game_handler()
-        if gh then yup_cache.gr = gh:Get("m_GameResult") end
+        if gh then
+            local current = gh:Get("m_GameResult")
+            yup_cache.gr = is_live(current) and current or nil
+        end
     end)
     return yup_cache.gr
 end
 
 local function get_table_reference()
-    if yup_cache.tr and is_live(yup_cache.tr) then return yup_cache.tr end
     pcall(function()
         local gs = get_game_subsystem()
-        if gs then yup_cache.tr = gs:Get("m_TableReference") end
+        if gs then
+            local current = gs:Get("m_TableReference")
+            yup_cache.tr = is_live(current) and current or nil
+        end
     end)
-    if not yup_cache.tr then
+    if not is_live(yup_cache.tr) then
         pcall(function()
             local tr = FindFirstOf("PFXTableReference")
             if not is_live(tr) then tr = FindFirstOf("YUPTableReference") end
@@ -250,16 +244,108 @@ end
 
 local function invalidate_yup_cache()
     yup_cache = {}
-    cm_cache = nil
+    cm_cache, cm_cache_owner = nil, nil
 end
 
 -- ============================================================================
 -- SAFE CHEAT CALL HELPER
 -- ============================================================================
+-- These native UFunctions have required reflected inputs. UE initializes a
+-- missing parameter buffer to zero, so Call() can return without an error even
+-- though the action affected the wrong entry or nothing at all.
+local required_inputs = {
+    PFXDebug_TablePerkLevelSet = 3,
+    PFXDebug_TableMasteryLevelSet = 3,
+    PFXDebug_TableAwardUnlock = 2,
+    PFXDebug_TableAwardLock = 2,
+    PFXDebug_Collectibles_UnlockEntry = 1,
+    PFXDebug_Collectibles_LockEntry = 1,
+    PFXDebug_Collectibles_UnlockAllEntriesInBundle = 2,
+    PFXDebug_Collectibles_LockAllEntriesInBundle = 1,
+    PFXDebug_Achievement_Unlock = 1,
+    PFXDebug_Achievement_SetProgress = 2,
+    PFXDebug_Achievement_AddProgress = 2,
+    PFXDebug_Championship_MaxLeague = 1,
+    PFXDebug_Championship_SetDebugMatch = 1,
+    PFXDebug_Championship_MissionReward = 2,
+    PFXDebug_Championship_MasteryLevelSet = 2,
+    PFXDebug_Championship_BenefitGrant = 1,
+    PFXDebug_Championship_BenefitEffectCalculator = 1,
+    PFXDebug_Sequence_SetPlaybackPosition = 2,
+    PFXDebug_RewardWheel_AddSpin = 2,
+    PFXDebug_Onboarding_ShowHintPanelByName = 1,
+    PFXDebug_Onboarding_ShowHintPanelByIndex = 1,
+}
+local input_types = {
+    PFXDebug_TablePerkLevelSet = {"number", "number", "number"},
+    PFXDebug_TableMasteryLevelSet = {"number", "number", "number"},
+    PFXDebug_TableAwardUnlock = {"number", "number"},
+    PFXDebug_TableAwardLock = {"number", "number"},
+    PFXDebug_Collectibles_UnlockEntry = {"string"},
+    PFXDebug_Collectibles_LockEntry = {"string"},
+    PFXDebug_Collectibles_UnlockAllEntriesInBundle = {"string", "boolean"},
+    PFXDebug_Collectibles_LockAllEntriesInBundle = {"string"},
+    PFXDebug_Achievement_Unlock = {"number"},
+    PFXDebug_Achievement_SetProgress = {"number", "number"},
+    PFXDebug_Achievement_AddProgress = {"number", "number"},
+    PFXDebug_Championship_MaxLeague = {"string"},
+    PFXDebug_Championship_SetDebugMatch = {"string"},
+    PFXDebug_Championship_MissionReward = {"string", "number"},
+    PFXDebug_Championship_MasteryLevelSet = {"number", "number"},
+    PFXDebug_Championship_BenefitGrant = {"number"},
+    PFXDebug_Championship_BenefitEffectCalculator = {"table"},
+    PFXDebug_Sequence_SetPlaybackPosition = {"string", "number"},
+    PFXDebug_RewardWheel_AddSpin = {"string", "number"},
+    PFXDebug_Onboarding_ShowHintPanelByName = {"string"},
+    PFXDebug_Onboarding_ShowHintPanelByIndex = {"number"},
+}
 local function call_cheat(func_name, ...)
-    local cm = get_cheat_manager()
-    if not cm then return false, "no CheatManager" end
     local args = table.pack(...)
+    local required = required_inputs[func_name]
+    if required then
+        if args.n < required then
+            return false, func_name .. " requires " .. required .. " input(s); got " .. args.n
+        end
+        for i = 1, required do
+            if args[i] == nil or args[i] == "" then
+                return false, func_name .. " requires a nonempty input " .. i
+            end
+            local expected_type = input_types[func_name] and input_types[func_name][i]
+            if expected_type and type(args[i]) ~= expected_type then
+                return false, func_name .. " input " .. i .. " must be " .. expected_type
+            end
+        end
+    end
+    local cm
+    if func_name == "ToggleROMDebug" then
+        -- IDA, current libUnreal.so: the YUP exec method uses no instance state.
+        -- It flips byte_8F66150 only when qword_91D7850->(+88)->(+64) exists.
+        -- A second CheatManager would compete with the controller's PFX manager.
+        local ok, result = pcall(function()
+            local b = YUP.GetLibBase()
+            b = type(b) == "number" and b or PtrToInt(b)
+            local rom = MemReadU64(b + 0x91D7850)
+            if not rom or rom == 0 then return "ROM subsystem unavailable" end
+            local state = MemReadU64(rom + 88)
+            if not state or state == 0 then return "ROM state unavailable" end
+            local machine = MemReadU64(state + 64)
+            if not machine or machine == 0 then return "ROM machine unavailable" end
+            local flag = b + 0x8F66150
+            local previous = MemReadU8(flag)
+            if previous ~= 0 and previous ~= 1 then return "unexpected ROM debug flag" end
+            local next_value = previous ~ 1
+            if not MemWriteU8(flag, next_value) then return "ROM debug flag write failed" end
+            return "ROM debug " .. (next_value == 1 and "on" or "off")
+        end)
+        if not ok then return false, "ROM debug failed: " .. tostring(result) end
+        if result:find("unavailable") or result:find("unexpected") or result:find("failed") then
+            return false, result
+        end
+        return true, result
+    else
+        cm = get_cheat_manager()
+    end
+    if not cm then return false, "no CheatManager" end
     local ok, err = pcall(function() cm:Call(func_name, table.unpack(args, 1, args.n)) end)
     if ok then
         Log(TAG .. ": " .. func_name .. " OK")
@@ -268,6 +354,30 @@ local function call_cheat(func_name, ...)
         Log(TAG .. ": " .. func_name .. " FAILED: " .. tostring(err))
         return false, func_name .. " failed: " .. tostring(err)
     end
+end
+
+-- The per-table native cheats require a PIT table ID. Passing no argument
+-- silently selects table 0 in UE's parameter buffer, which is usually not the
+-- table currently being played.
+local function current_table_id()
+    local info = nil
+    pcall(function()
+        local subsystem = get_game_subsystem()
+        local handler = subsystem and subsystem:Call("GetGameHandler")
+        local reference = is_live(handler) and handler:Get("m_OwnerTableManager") or nil
+        if is_live(reference) then info = reference:Get("m_TableInfo") end
+    end)
+    if not is_live(info) then return nil end
+    local id = nil
+    pcall(function() id = info:Get("PitID") end)
+    if type(id) ~= "number" or id < 0 or id > 100000 then return nil end
+    return math.floor(id)
+end
+
+local function call_current_table_cheat(func_name, ...)
+    local id = current_table_id()
+    if id == nil then return false, "no active table ID" end
+    return call_cheat(func_name, id, ...)
 end
 
 -- ============================================================================
@@ -579,18 +689,20 @@ add("yup_get_score", "Get Current Score", "YUP_Engine", function()
     local gr = get_game_result()
     if not gr then return false, "no GameResult" end
     local score = ""
-    pcall(function() score = gr:Call("GetScoreAsFormattedString") end)
+    local ok, err = pcall(function() score = gr:Call("GetScoreAsFormattedString") end)
+    if not ok then return false, tostring(err) end
     Log(TAG .. ": Score = " .. tostring(score))
     return true, "Score: " .. tostring(score)
 end)
 add("yup_get_game_state", "Get Game State", "YUP_Engine", function()
     local state = "unknown"
-    pcall(function()
+    local ok, err = pcall(function()
         local gs = FindFirstOf("GFO_PlayTable_C")
         if is_live(gs) then
             state = tostring(gs:Get("GameState"))
         end
     end)
+    if not ok or state == "unknown" then return false, tostring(err or "no active PlayTable") end
     Log(TAG .. ": GameState = " .. state)
     return true, "GameState: " .. state
 end)
@@ -609,14 +721,14 @@ end)
 add("yup_set_flag", "Set GameInfo Flag 0", "YUP_Engine", function()
     local gi = get_game_info()
     if not gi then return false, "no GameInfo" end
-    pcall(function() gi:Call("SetFlag_bp", 0) end)
-    return true, "SetFlag_bp(0)"
+    local ok, err = pcall(function() gi:Call("SetFlag_bp", 0) end)
+    return ok, ok and ("SetFlag_bp(0)") or tostring(err)
 end)
 add("yup_remove_flag", "Remove GameInfo Flag 0", "YUP_Engine", function()
     local gi = get_game_info()
     if not gi then return false, "no GameInfo" end
-    pcall(function() gi:Call("RemoveFlag_bp", 0) end)
-    return true, "RemoveFlag_bp(0)"
+    local ok, err = pcall(function() gi:Call("RemoveFlag_bp", 0) end)
+    return ok, ok and ("RemoveFlag_bp(0)") or tostring(err)
 end)
 
 -- ── YUP Engine — Gameflow Control ───────────────────────────────────────────
@@ -624,14 +736,16 @@ add("yup_is_playing", "Is Playing On Table?", "YUP_Engine", function()
     local gs = get_game_subsystem()
     if not gs then return false, "no GameSubsystem" end
     local playing = false
-    pcall(function() playing = gs:Call("IsPlayingOnTable") end)
+    local ok, err = pcall(function() playing = gs:Call("IsPlayingOnTable") end)
+    if not ok then return false, tostring(err) end
     return true, "IsPlayingOnTable: " .. tostring(playing)
 end)
 add("yup_environment", "Get Environment", "YUP_Engine", function()
     local gfm = get_gameflow_manager()
     if not gfm then return false, "no GameflowManager" end
     local env = "unknown"
-    pcall(function() env = tostring(gfm:Call("GetEnvironment")) end)
+    local ok, err = pcall(function() env = tostring(gfm:Call("GetEnvironment")) end)
+    if not ok then return false, tostring(err) end
     return true, "Environment: " .. env
 end)
 add("yup_is_mr", "Is Mixed Reality?", "YUP_Engine", function()
@@ -639,7 +753,8 @@ add("yup_is_mr", "Is Mixed Reality?", "YUP_Engine", function()
     if not gfm then return false, "no GameflowManager" end
     local gi = get_game_instance()
     local mr = false
-    pcall(function() mr = gfm:Call("IsMixedReality", gi) end)
+    local ok, err = pcall(function() mr = gfm:Call("IsMixedReality", gi) end)
+    if not ok then return false, tostring(err) end
     return true, "IsMixedReality: " .. tostring(mr)
 end)
 
@@ -647,50 +762,50 @@ end)
 add("table_pause", "Pause Game", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("PauseGame") end)
-    return true, "PauseGame"
+    local ok, err = pcall(function() pt:Call("PauseGame") end)
+    return ok, ok and ("PauseGame") or tostring(err)
 end)
 add("table_resume", "Resume Game", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("ResumeGame") end)
-    return true, "ResumeGame"
+    local ok, err = pcall(function() pt:Call("ResumeGame") end)
+    return ok, ok and ("ResumeGame") or tostring(err)
 end)
 add("table_restart", "Restart Game", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("RestartGame") end)
-    return true, "RestartGame"
+    local ok, err = pcall(function() pt:Call("RestartGame") end)
+    return ok, ok and ("RestartGame") or tostring(err)
 end)
 add("table_exit", "Exit Game", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("ExitGame") end)
-    return true, "ExitGame"
+    local ok, err = pcall(function() pt:Call("ExitGame") end)
+    return ok, ok and ("ExitGame") or tostring(err)
 end)
 add("table_guide_on", "Table Guide ON", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("SetTableGuideActive", true) end)
-    return true, "TableGuide ON"
+    local ok, err = pcall(function() pt:Call("SetTableGuideActive", true) end)
+    return ok, ok and ("TableGuide ON") or tostring(err)
 end)
 add("table_guide_off", "Table Guide OFF", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("SetTableGuideActive", false) end)
-    return true, "TableGuide OFF"
+    local ok, err = pcall(function() pt:Call("SetTableGuideActive", false) end)
+    return ok, ok and ("TableGuide OFF") or tostring(err)
 end)
 add("table_env_hide", "Hide Environment", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("SetEnvironmentVisibility", false, true) end)
-    return true, "Environment HIDDEN"
+    local ok, err = pcall(function() pt:Call("SetEnvironmentVisibility", false, true) end)
+    return ok, ok and ("Environment HIDDEN") or tostring(err)
 end)
 add("table_env_show", "Show Environment", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
     if not is_live(pt) then return false, "no PlayTable" end
-    pcall(function() pt:Call("SetEnvironmentVisibility", true, false) end)
-    return true, "Environment VISIBLE"
+    local ok, err = pcall(function() pt:Call("SetEnvironmentVisibility", true, false) end)
+    return ok, ok and ("Environment VISIBLE") or tostring(err)
 end)
 add("table_is_paused", "Is Paused?", "Table_Control", function()
     local pt = FindFirstOf("GFO_PlayTable_C")
@@ -704,74 +819,74 @@ end)
 add("input_left_press", "Left Flipper PRESS", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("LeftFlipperPressed") end)
-    return true, "LeftFlipperPressed"
+    local ok, err = pcall(function() ih:Call("LeftFlipperPressed") end)
+    return ok, ok and ("LeftFlipperPressed") or tostring(err)
 end)
 add("input_left_release", "Left Flipper RELEASE", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("LeftFlipperReleased") end)
-    return true, "LeftFlipperReleased"
+    local ok, err = pcall(function() ih:Call("LeftFlipperReleased") end)
+    return ok, ok and ("LeftFlipperReleased") or tostring(err)
 end)
 add("input_right_press", "Right Flipper PRESS", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("RightFlipperPressed") end)
-    return true, "RightFlipperPressed"
+    local ok, err = pcall(function() ih:Call("RightFlipperPressed") end)
+    return ok, ok and ("RightFlipperPressed") or tostring(err)
 end)
 add("input_right_release", "Right Flipper RELEASE", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("RightFlipperReleased") end)
-    return true, "RightFlipperReleased"
+    local ok, err = pcall(function() ih:Call("RightFlipperReleased") end)
+    return ok, ok and ("RightFlipperReleased") or tostring(err)
 end)
 add("input_launch_press", "Digital Launch PRESS", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("DigitalLaunchPressed") end)
-    return true, "DigitalLaunchPressed"
+    local ok, err = pcall(function() ih:Call("DigitalLaunchPressed") end)
+    return ok, ok and ("DigitalLaunchPressed") or tostring(err)
 end)
 add("input_launch_release", "Digital Launch RELEASE", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("DigitalLaunchReleased") end)
-    return true, "DigitalLaunchReleased"
+    local ok, err = pcall(function() ih:Call("DigitalLaunchReleased") end)
+    return ok, ok and ("DigitalLaunchReleased") or tostring(err)
 end)
 add("input_launch_pressure", "Analogue Launch 100%", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnAnalogueLaunchPressure", 1.0) end)
-    return true, "OnAnalogueLaunchPressure(1.0)"
+    local ok, err = pcall(function() ih:Call("OnAnalogueLaunchPressure", 1.0) end)
+    return ok, ok and ("OnAnalogueLaunchPressure(1.0)") or tostring(err)
 end)
 add("input_nudge_left", "Nudge LEFT", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnNudgeGesture", -1.0, 0.0) end)
-    return true, "NudgeGesture(-1, 0)"
+    local ok, err = pcall(function() ih:Call("OnNudgeGesture", -1.0, 0.0) end)
+    return ok, ok and ("NudgeGesture(-1, 0)") or tostring(err)
 end)
 add("input_nudge_right", "Nudge RIGHT", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnNudgeGesture", 1.0, 0.0) end)
-    return true, "NudgeGesture(1, 0)"
+    local ok, err = pcall(function() ih:Call("OnNudgeGesture", 1.0, 0.0) end)
+    return ok, ok and ("NudgeGesture(1, 0)") or tostring(err)
 end)
 add("input_nudge_forward", "Nudge FORWARD", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnNudgeGesture", 0.0, 1.0) end)
-    return true, "NudgeGesture(0, 1)"
+    local ok, err = pcall(function() ih:Call("OnNudgeGesture", 0.0, 1.0) end)
+    return ok, ok and ("NudgeGesture(0, 1)") or tostring(err)
 end)
 add("input_powerup_press", "Powerup PRESS", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnUsePowerupPressed") end)
-    return true, "UsePowerupPressed"
+    local ok, err = pcall(function() ih:Call("OnUsePowerupPressed") end)
+    return ok, ok and ("UsePowerupPressed") or tostring(err)
 end)
 add("input_extras_press", "Visual Extras PRESS", "Input", function()
     local ih = FindFirstOf("PFXPlayTableInputHandler")
     if not is_live(ih) then return false, "no InputHandler" end
-    pcall(function() ih:Call("OnVisualExtrasPressed") end)
-    return true, "VisualExtrasPressed"
+    local ok, err = pcall(function() ih:Call("OnVisualExtrasPressed") end)
+    return ok, ok and ("VisualExtrasPressed") or tostring(err)
 end)
 
 -- ── VR Pawn Control ─────────────────────────────────────────────────────────
@@ -779,64 +894,64 @@ add("pawn_blink", "Blink (fade out/in)", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("Blink", nil, 0.5, 0.1) end)
-    return true, "Blink(0.5s, 0.1s hold)"
+    local ok, err = pcall(function() pawn:Call("Blink", nil, 0.5, 0.1) end)
+    return ok, ok and ("Blink(0.5s, 0.1s hold)") or tostring(err)
 end)
 add("pawn_disable_actions", "Disable Player Actions", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("DisableActions") end)
-    return true, "DisableActions"
+    local ok, err = pcall(function() pawn:Call("DisableActions") end)
+    return ok, ok and ("DisableActions") or tostring(err)
 end)
 add("pawn_enable_actions", "Enable Player Actions", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("EnableActions") end)
-    return true, "EnableActions"
+    local ok, err = pcall(function() pawn:Call("EnableActions") end)
+    return ok, ok and ("EnableActions") or tostring(err)
 end)
 add("pawn_hide_hints", "Hide Control Hints", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetControlHintVisibility", false) end)
-    return true, "Hints HIDDEN"
+    local ok, err = pcall(function() pawn:Call("SetControlHintVisibility", false) end)
+    return ok, ok and ("Hints HIDDEN") or tostring(err)
 end)
 add("pawn_show_hints", "Show Control Hints", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetControlHintVisibility", true) end)
-    return true, "Hints VISIBLE"
+    local ok, err = pcall(function() pawn:Call("SetControlHintVisibility", true) end)
+    return ok, ok and ("Hints VISIBLE") or tostring(err)
 end)
 add("pawn_fade_enable", "Enable Fade", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetFadeEnabled", true) end)
-    return true, "Fade ENABLED"
+    local ok, err = pcall(function() pawn:Call("SetFadeEnabled", true) end)
+    return ok, ok and ("Fade ENABLED") or tostring(err)
 end)
 add("pawn_fade_disable", "Disable Fade", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetFadeEnabled", false) end)
-    return true, "Fade DISABLED"
+    local ok, err = pcall(function() pawn:Call("SetFadeEnabled", false) end)
+    return ok, ok and ("Fade DISABLED") or tostring(err)
 end)
 add("pawn_loading_on", "Loading Widget ON", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetLoadingWidgetActive", true) end)
-    return true, "LoadingWidget ON"
+    local ok, err = pcall(function() pawn:Call("SetLoadingWidgetActive", true) end)
+    return ok, ok and ("LoadingWidget ON") or tostring(err)
 end)
 add("pawn_loading_off", "Loading Widget OFF", "VR_Pawn", function()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
     if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
     if not is_live(pawn) then return false, "no VR Pawn" end
-    pcall(function() pawn:Call("SetLoadingWidgetActive", false) end)
-    return true, "LoadingWidget OFF"
+    local ok, err = pcall(function() pawn:Call("SetLoadingWidgetActive", false) end)
+    return ok, ok and ("LoadingWidget OFF") or tostring(err)
 end)
 
 -- ── Table Info Queries ──────────────────────────────────────────────────────
@@ -900,83 +1015,83 @@ end)
 
 -- ── PFXCheatManager — Per-Table Perks ────────────────────────────────────────
 add("perk_max_table", "Max Perks (Current Table)", "PFX_Perks", function()
-    return call_cheat("PFXDebug_TablePerkMaxTable")
+    return call_current_table_cheat("PFXDebug_TablePerkMaxTable")
 end)
 add("perk_reset_table", "Reset Perks (Current Table)", "PFX_Perks", function()
-    return call_cheat("PFXDebug_TablePerkResetTable")
+    return call_current_table_cheat("PFXDebug_TablePerkResetTable")
 end)
-add("perk_level_set", "Set Perk Level", "PFX_Perks", function()
-    return call_cheat("PFXDebug_TablePerkLevelSet")
+add("perk_level_set", "Set Perk Level (requires perk, level)", "PFX_Perks", function(perk, level)
+    return call_current_table_cheat("PFXDebug_TablePerkLevelSet", perk, level)
 end)
 
 -- ── PFXCheatManager — Per-Table Mastery ─────────────────────────────────────
 add("mastery_max_table", "Max Mastery (Current Table)", "PFX_Mastery", function()
-    return call_cheat("PFXDebug_TableMasteryMaxTable")
+    return call_current_table_cheat("PFXDebug_TableMasteryMaxTable")
 end)
 add("mastery_reset_table", "Reset Mastery (Current Table)", "PFX_Mastery", function()
-    return call_cheat("PFXDebug_TableMasteryResetTable")
+    return call_current_table_cheat("PFXDebug_TableMasteryResetTable")
 end)
-add("mastery_level_set", "Set Mastery Level", "PFX_Mastery", function()
-    return call_cheat("PFXDebug_TableMasteryLevelSet")
+add("mastery_level_set", "Set Mastery Level (requires index, level)", "PFX_Mastery", function(index, level)
+    return call_current_table_cheat("PFXDebug_TableMasteryLevelSet", index, level)
 end)
 
 -- ── PFXCheatManager — Per-Table Awards ──────────────────────────────────────
 add("awards_unlock_table", "Unlock Awards (Current Table)", "PFX_Awards", function()
-    return call_cheat("PFXDebug_TableAwardUnlockTable")
+    return call_current_table_cheat("PFXDebug_TableAwardUnlockTable")
 end)
 add("awards_lock_table", "Lock Awards (Current Table)", "PFX_Awards", function()
-    return call_cheat("PFXDebug_TableAwardLockTable")
+    return call_current_table_cheat("PFXDebug_TableAwardLockTable")
 end)
-add("awards_unlock_single", "Unlock Single Award", "PFX_Awards", function()
-    return call_cheat("PFXDebug_TableAwardUnlock")
+add("awards_unlock_single", "Unlock Single Award (requires index)", "PFX_Awards", function(index)
+    return call_current_table_cheat("PFXDebug_TableAwardUnlock", index)
 end)
-add("awards_lock_single", "Lock Single Award", "PFX_Awards", function()
-    return call_cheat("PFXDebug_TableAwardLock")
+add("awards_lock_single", "Lock Single Award (requires index)", "PFX_Awards", function(index)
+    return call_current_table_cheat("PFXDebug_TableAwardLock", index)
 end)
 
 -- ── PFXCheatManager — Per-Entry Collectibles ────────────────────────────────
-add("collectibles_unlock_entry", "Unlock Single Entry", "PFX_Collectibles", function()
-    return call_cheat("PFXDebug_Collectibles_UnlockEntry")
+add("collectibles_unlock_entry", "Unlock Single Entry (requires ID)", "PFX_Collectibles", function(entry_id)
+    return call_cheat("PFXDebug_Collectibles_UnlockEntry", entry_id)
 end)
-add("collectibles_lock_entry", "Lock Single Entry", "PFX_Collectibles", function()
-    return call_cheat("PFXDebug_Collectibles_LockEntry")
+add("collectibles_lock_entry", "Lock Single Entry (requires ID)", "PFX_Collectibles", function(entry_id)
+    return call_cheat("PFXDebug_Collectibles_LockEntry", entry_id)
 end)
-add("collectibles_unlock_bundle", "Unlock All In Bundle (Brand New)", "PFX_Collectibles", function()
-    return call_cheat("PFXDebug_Collectibles_UnlockAllEntriesInBundle", "", true)
+add("collectibles_unlock_bundle", "Unlock Bundle (requires name)", "PFX_Collectibles", function(bundle_name)
+    return call_cheat("PFXDebug_Collectibles_UnlockAllEntriesInBundle", bundle_name, true)
 end)
-add("collectibles_lock_bundle", "Lock All In Bundle", "PFX_Collectibles", function()
-    return call_cheat("PFXDebug_Collectibles_LockAllEntriesInBundle")
+add("collectibles_lock_bundle", "Lock Bundle (requires name)", "PFX_Collectibles", function(bundle_name)
+    return call_cheat("PFXDebug_Collectibles_LockAllEntriesInBundle", bundle_name)
 end)
 
 -- ── PFXCheatManager — Per-Achievement ───────────────────────────────────────
-add("achievement_unlock_single", "Unlock Single Achievement", "PFX_Achievements", function()
-    return call_cheat("PFXDebug_Achievement_Unlock")
+add("achievement_unlock_single", "Unlock Single Achievement (requires ID)", "PFX_Achievements", function(id)
+    return call_cheat("PFXDebug_Achievement_Unlock", id)
 end)
-add("achievement_set_progress", "Set Achievement Progress", "PFX_Achievements", function()
-    return call_cheat("PFXDebug_Achievement_SetProgress")
+add("achievement_set_progress", "Set Achievement Progress (requires ID, percent)", "PFX_Achievements", function(id, percent)
+    return call_cheat("PFXDebug_Achievement_SetProgress", id, percent)
 end)
-add("achievement_add_progress", "Add Achievement Progress", "PFX_Achievements", function()
-    return call_cheat("PFXDebug_Achievement_AddProgress")
+add("achievement_add_progress", "Add Achievement Progress (requires ID, percent)", "PFX_Achievements", function(id, percent)
+    return call_cheat("PFXDebug_Achievement_AddProgress", id, percent)
 end)
 
 -- ── PFXCheatManager — Championship Extras ───────────────────────────────────
-add("championship_max_league", "Max League", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_MaxLeague")
+add("championship_max_league", "Max League (requires ID)", "PFX_Championship", function(id)
+    return call_cheat("PFXDebug_Championship_MaxLeague", id)
 end)
-add("championship_set_debug_match", "Set Debug Match", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_SetDebugMatch")
+add("championship_set_debug_match", "Set Debug Match (requires ID)", "PFX_Championship", function(id)
+    return call_cheat("PFXDebug_Championship_SetDebugMatch", id)
 end)
-add("championship_mission_reward", "Mission Reward", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_MissionReward")
+add("championship_mission_reward", "Mission Reward (requires ID, tier)", "PFX_Championship", function(id, tier)
+    return call_cheat("PFXDebug_Championship_MissionReward", id, tier)
 end)
-add("championship_mastery_level_set", "Set Championship Mastery Level", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_MasteryLevelSet")
+add("championship_mastery_level_set", "Set Championship Mastery Level (requires index, level)", "PFX_Championship", function(index, level)
+    return call_cheat("PFXDebug_Championship_MasteryLevelSet", index, level)
 end)
-add("championship_benefit_grant", "Grant Championship Benefit", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_BenefitGrant")
+add("championship_benefit_grant", "Grant Championship Benefit (requires amount)", "PFX_Championship", function(amount)
+    return call_cheat("PFXDebug_Championship_BenefitGrant", amount)
 end)
-add("championship_benefit_calc", "Benefit Effect Calculator", "PFX_Championship", function()
-    return call_cheat("PFXDebug_Championship_BenefitEffectCalculator")
+add("championship_benefit_calc", "Benefit Effect Calculator (requires benefit list)", "PFX_Championship", function(benefits)
+    return call_cheat("PFXDebug_Championship_BenefitEffectCalculator", benefits)
 end)
 
 -- ── PFXCheatManager — Audio Extras ──────────────────────────────────────────
@@ -991,17 +1106,17 @@ add("audio_music_cutoff_20k", "Music Cutoff 20kHz (full)", "PFX_Audio", function
 end)
 
 -- ── PFXCheatManager — Sequence / Onboarding ─────────────────────────────────
-add("sequence_set_playback", "Set Sequence Playback Position", "PFX_Misc", function()
-    return call_cheat("PFXDebug_Sequence_SetPlaybackPosition")
+add("sequence_set_playback", "Set Sequence Playback Position (requires name, frame)", "PFX_Misc", function(name, frame)
+    return call_cheat("PFXDebug_Sequence_SetPlaybackPosition", name, frame)
 end)
-add("reward_wheel_spin", "Add Reward Wheel Spin", "PFX_Misc", function()
-    return call_cheat("PFXDebug_RewardWheel_AddSpin")
+add("reward_wheel_spin", "Add Reward Wheel Spin (requires ID, amount)", "PFX_Misc", function(id, amount)
+    return call_cheat("PFXDebug_RewardWheel_AddSpin", id, amount)
 end)
-add("onboarding_hint_by_name", "Show Hint Panel By Name", "PFX_Misc", function()
-    return call_cheat("PFXDebug_Onboarding_ShowHintPanelByName")
+add("onboarding_hint_by_name", "Show Hint Panel By Name (requires name)", "PFX_Misc", function(name)
+    return call_cheat("PFXDebug_Onboarding_ShowHintPanelByName", name)
 end)
-add("onboarding_hint_by_index", "Show Hint Panel By Index", "PFX_Misc", function()
-    return call_cheat("PFXDebug_Onboarding_ShowHintPanelByIndex")
+add("onboarding_hint_by_index", "Show Hint Panel By Index (requires index)", "PFX_Misc", function(index)
+    return call_cheat("PFXDebug_Onboarding_ShowHintPanelByIndex", index)
 end)
 
 -- ── BP_CheatManager_C — MR / Camera ────────────────────────────────────────
@@ -1095,14 +1210,14 @@ end)
 add("gfm_show_loading", "Show Loading Screen", "Gameflow", function()
     local gfm = get_gameflow_manager()
     if not gfm then return false, "no GameflowManager" end
-    pcall(function() gfm:Call("BP_ShowLoadingScreen") end)
-    return true, "BP_ShowLoadingScreen"
+    local ok, err = pcall(function() gfm:Call("BP_ShowLoadingScreen") end)
+    return ok, ok and "BP_ShowLoadingScreen" or tostring(err)
 end)
 add("gfm_hide_loading", "Hide Loading Screen", "Gameflow", function()
     local gfm = get_gameflow_manager()
     if not gfm then return false, "no GameflowManager" end
-    pcall(function() gfm:Call("BP_HideLoadingScreen") end)
-    return true, "BP_HideLoadingScreen"
+    local ok, err = pcall(function() gfm:Call("BP_HideLoadingScreen") end)
+    return ok, ok and "BP_HideLoadingScreen" or tostring(err)
 end)
 
 -- ============================================================================
@@ -1144,10 +1259,10 @@ local api = {
     cat_order             = cat_order,
 
     -- Run action by ID
-    run = function(action_id)
+    run = function(action_id, ...)
         for _, a in ipairs(CHEAT_ACTIONS) do
             if a.id == action_id then
-                local ok, msg = a.fn()
+                local ok, msg = a.fn(...)
                 return ok, msg
             end
         end
@@ -1168,7 +1283,7 @@ local api = {
 
     -- Status
     status = function()
-        local cm = get_cheat_manager()
+        local cm = peek_cheat_manager()
         local cm_name = cm and cm:GetFullName() or "NONE"
         local gh = get_game_handler()
         local gh_name = gh and gh:GetName() or "NONE"
@@ -1195,6 +1310,19 @@ end)
 pcall(function()
     RegisterCommand("nc_run", function(action_id)
         local ok, msg = api.run(action_id)
+        return TAG .. ": " .. tostring(ok) .. " — " .. tostring(msg)
+    end)
+end)
+pcall(function()
+    -- Bridge form: nc_run_args perk_level_set|0|3. Text IDs may be passed in
+    -- place of numbers; the menu's zero-argument button reports what's needed.
+    RegisterCommand("nc_run_args", function(line)
+        local fields = {}
+        for field in (tostring(line or "") .. "|"):gmatch("(.-)|") do
+            fields[#fields + 1] = tonumber(field) or field
+        end
+        if #fields == 0 or fields[1] == "" then return TAG .. ": missing action ID" end
+        local ok, msg = api.run(fields[1], table.unpack(fields, 2))
         return TAG .. ": " .. tostring(ok) .. " — " .. tostring(msg)
     end)
 end)

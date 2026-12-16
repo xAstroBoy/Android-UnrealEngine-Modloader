@@ -20,7 +20,9 @@ namespace symbols
     // 3. Pattern/AOB scan against libUE4.so mapped memory
     // 4. UE4Dumper fallback offset (if registered)
     // Returns nullptr if all fail — never a wrong address.
-    void *resolve(const std::string &name);
+    // Set required=false for capability probes. A missing optional symbol is
+    // reported as unavailable, while an actual required lookup remains ERROR.
+    void *resolve(const std::string &name, bool required = true);
 
     // Resolve with a fallback offset relative to libUE4.so base
     // Used only for UE4Dumper-derived constants as Priority 5

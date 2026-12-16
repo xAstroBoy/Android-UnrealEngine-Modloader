@@ -172,6 +172,16 @@ local function entry_key(obj)
     return entry_id(obj)
 end
 
+local entryKeyCache = {}
+local function cached_entry_key(obj)
+    local id = entry_id(obj)
+    local cached = entryKeyCache[id]
+    if cached then return cached end
+    local key = entry_key(obj)
+    if id ~= "" and key ~= "" then entryKeyCache[id] = key end
+    return key
+end
+
 local function shuffle(arr)
     if not arr or #arr <= 1 then return arr end
     for i = #arr, 2, -1 do
@@ -385,7 +395,8 @@ local function extract_ip_from_tag(tagStr)
     return nil, nil
 end
 
-local function build_entry_pool(yield_every)
+local function build_entry_pool(yield_every, entries_override)
+    entryKeyCache = {}
     entryPool = {}
     ballByIP = {}
     trailByIP = {}
@@ -407,8 +418,8 @@ local function build_entry_pool(yield_every)
     -- MaxAll already snapshots every collectible after the hub stabilizes.
     -- Reuse that list; otherwise one subclass-inclusive walk replaces fourteen
     -- separate full GUObjectArray scans.
-    local entries = nil
-    if not forcePoolRescan then
+    local entries = entries_override
+    if not entries and not forcePoolRescan then
         pcall(function()
             if _G.PFX_Max and _G.PFX_Max.entries then entries = _G.PFX_Max.entries() end
         end)
@@ -422,6 +433,8 @@ local function build_entry_pool(yield_every)
                         pcall(function()
                             local catID = get_category_id(entry)
                             local key = entry_key(entry)
+                            local identity = entry_id(entry)
+                            if identity ~= "" and key ~= "" then entryKeyCache[identity] = key end
 
                             -- entry_key already queried GetEntryID. Reuse its tag
                             -- instead of another ProcessEvent for every entry.
@@ -546,10 +559,13 @@ local function build_entry_pool_async(on_done)
     if on_done then poolBuildWaiters[#poolBuildWaiters + 1] = on_done end
     if poolBuildBusy then return true end
     poolBuildBusy = true
-    local co = coroutine.create(function() return build_entry_pool(4) end)
+    local co = nil
     local function step()
         if _G._RAND_GEN ~= MY_GEN then poolBuildBusy = false; return end
+        local stepStart = os.clock()
         local ok, result = coroutine.resume(co)
+        local stepMs = (os.clock() - stepStart) * 1000
+        if stepMs > 16 then Log(TAG .. string.format(": pool reflection step %.1f ms", stepMs)) end
         if not ok then
             poolBuildBusy = false
             poolBuildWaiters = {}
@@ -565,7 +581,31 @@ local function build_entry_pool_async(on_done)
             ExecuteWithDelay(16, step)
         end
     end
-    ExecuteWithDelay(16, step)
+    -- Resolve the full object list in bounded slices before reflection. The
+    -- coroutine only yields while processing entries; its old upfront
+    -- FindAllOf still blocked one frame even though the caller was async.
+    local function start_build(entries)
+        co = coroutine.create(function() return build_entry_pool(4, entries) end)
+        ExecuteWithDelay(16, step)
+    end
+    if FindAllOfSlice then
+        local entries, cursor = {}, 0
+        local function scan()
+            if _G._RAND_GEN ~= MY_GEN then poolBuildBusy = false; return end
+            local scanStart = os.clock()
+            local part = FindAllOfSlice("PFXCollectibleEntry", cursor, 512, true)
+            local scanMs = (os.clock() - scanStart) * 1000
+            if scanMs > 16 then
+                Log(TAG .. string.format(": pool enumerate slice %.1f ms at %d", scanMs, cursor))
+            end
+            for _, entry in ipairs(part.items or {}) do entries[#entries + 1] = entry end
+            cursor = part.next
+            if part.done then start_build(entries) else ExecuteWithDelay(16, scan) end
+        end
+        ExecuteWithDelay(16, scan)
+    else
+        start_build(nil)
+    end
     return true
 end
 
@@ -593,10 +633,13 @@ local SLOT_COMPONENT_CLASSES = {
 -- Cache briefly so init, scramble and maintenance share the same snapshot.
 local _slots_cache = nil
 local _slots_cache_t = -1
-local SLOTS_CACHE_TTL = 8
+local SLOTS_CACHE_TTL = 60
 
 local function collect_live_slots(force)
-    local now = os.clock()
+    -- os.clock() is process CPU time. On Quest it can advance several seconds
+    -- during one wall second while the engine uses multiple cores, expiring
+    -- this cache early and repeating the full GUObjectArray walk in one frame.
+    local now = os.time()
     if not force and _slots_cache and (now - _slots_cache_t) < SLOTS_CACHE_TTL then
         return _slots_cache
     end
@@ -615,7 +658,10 @@ local function collect_live_slots(force)
     -- GUObjectArray walk. The old actor-by-actor search performed seven walks
     -- and stalled the game thread for multiple seconds on each init poll.
     -- Cabinet and player-arm components are managed by separate game logic.
+    local totalStart = os.clock()
+    local scanStart = totalStart
     local all = FindAllOf("PFXCollectibleSlotComponent", true) or {}
+    local scanMs = (os.clock() - scanStart) * 1000
     for _, slot in ipairs(all) do
         local n = name_of(slot)
         if n ~= "CollectibleSlot_Cabinet" and n ~= "CollectibleSlot_Arm" then
@@ -624,12 +670,30 @@ local function collect_live_slots(force)
     end
     _slots_cache = out
     _slots_cache_t = now
+    local totalMs = (os.clock() - totalStart) * 1000
+    if totalMs > 16 then
+        Log(TAG .. string.format(": slot scan %.1f ms (enumerate %.1f ms, candidates=%d, slots=%d)",
+            totalMs, scanMs, #all, #out))
+    end
     return out
 end
 
 local function count_registered_slots()
     local slots = collect_live_slots()
     return #slots, slots
+end
+
+-- Streaming creates slot components long after the hub first loads. Invalidate
+-- the snapshot on those events and retain a bounded periodic fallback, avoiding
+-- a full world scan every eight seconds while the player stands still.
+if NotifyOnNewObject then
+    for _, className in ipairs(SLOT_COMPONENT_CLASSES) do
+        pcall(function()
+            NotifyOnNewObject(className, function()
+                if _G._RAND_GEN == MY_GEN then _slots_cache_t = -1 end
+            end)
+        end)
+    end
 end
 
 local function count_empty_registered_slots(slots)
@@ -695,23 +759,24 @@ local function is_hub_slot(slot)
     return cn == "AC_CollectibleSlot_Hub_C"
 end
 
--- Cached reference to the single BP_Customization_Machine_C actor (floor/wall texture handler)
-local cachedMachine = nil
-local function get_machine()
-    if cachedMachine and is_live(cachedMachine) then return cachedMachine end
-    pcall(function() cachedMachine = FindFirstOf("BP_Customization_Machine_C") end)
-    return cachedMachine
-end
-
--- Cached reference to the room actor (BP_VR_Room_C) that holds floor/wall materials
-local cachedRoom = nil
-local function get_room()
-    if cachedRoom and is_live(cachedRoom) then return cachedRoom end
-    local machine = get_machine()
-    if machine then
-        pcall(function() cachedRoom = machine:Get("RoomRef") end)
+-- Each hub room has its own machine and Floor/Wall components. The first
+-- machine is not representative of the other rooms' equipped selections.
+local machinesCache, machinesCacheTime = nil, -1
+local function machine_for_slot(slot, category)
+    local now = os.time()
+    if not machinesCache or now - machinesCacheTime >= 8 then
+        machinesCache = FindAllOf("BP_Customization_Machine_C") or {}
+        machinesCacheTime = now
     end
-    return cachedRoom
+    local property = category == 6 and "FloorSlotComponent" or "WallSlotComponent"
+    for _, machine in ipairs(machinesCache) do
+        if is_live(machine) then
+            local component = nil
+            pcall(function() component = machine:Get(property) end)
+            if component == slot then return machine end
+        end
+    end
+    return nil
 end
 
 -- A slot is only safe to mutate once its OWNER STATION is live. A pod that has
@@ -736,6 +801,14 @@ local function slot_swap_ready(slot)
     local station = nil
     pcall(function() station = slot:Get("m_ownerStationComponent") end)
     return station ~= nil and is_live(station)
+end
+
+if NotifyOnNewObject then
+    pcall(function()
+        NotifyOnNewObject("BP_Customization_Machine_C", function()
+            if _G._RAND_GEN == MY_GEN then machinesCacheTime = -1 end
+        end)
+    end)
 end
 
 local function swap_slot_entry(slot, newEntry)
@@ -779,27 +852,27 @@ local function swap_slot_entry(slot, newEntry)
             local wrote = pcall(function() slot:Set("m_slotEntry", newEntry) end)
             if not wrote then return false end
         end
-        -- Apply to ALL rooms (there are multiple BP_VR_Room_C instances)
+        -- Apply only to the room that owns this slot. Applying every style to
+        -- every room made the final randomized slot overwrite all visuals.
         local cat = nil
         pcall(function() cat = slot:Get("SlotCategory") end)
-        local rooms = nil
-        pcall(function() rooms = FindAllOf("BP_VR_Room_C") end)
-        if rooms then
-            for _, room in ipairs(rooms) do
+        local machine = machine_for_slot(slot, cat)
+        if machine then
+            local room = nil
+            pcall(function() room = machine:Get("RoomRef") end)
+            if is_live(room) then
                 if cat == 6 then
                     pcall(function() room:Call("ApplyFloorStyle", newEntry) end)
                 elseif cat == 7 then
                     pcall(function() room:Call("ApplyWallStyle", newEntry) end)
                 end
             end
-        end
-        -- Also update the customization machine's preview display
-        local machine = get_machine()
-        if machine then
+            -- Refresh the preview on the machine that owns this selection.
             if cat == 6 then
                 pcall(function() machine:Call("SetPreview_Floor", newEntry) end)
             elseif cat == 7 then
-                pcall(function() machine:Call("SetPreview_Wall", newEntry) end)
+                -- The shipped Blueprint spells this function "Preivew".
+                pcall(function() machine:Call("SetPreivew_Wall", newEntry) end)
             end
         end
         return true
@@ -909,52 +982,127 @@ end
 -- v28: Execute swaps in small batches (BATCH_SIZE per tick) with delay between
 -- batches, giving the engine time to process component updates.
 -- ============================================================================
-local SCRAMBLE_BATCH_SIZE = 8   -- swaps per batch
+-- A native ChangeSlotEntry can take ~100 ms on a streamed cabinet. Eight in
+-- one callback produced measured 797-826 ms GameThread stalls. Keep each
+-- callback to one swap so the scheduler can yield between engine updates.
+local SCRAMBLE_BATCH_SIZE = 1   -- swaps per callback
 local SCRAMBLE_BATCH_DELAY = 200 -- ms between batches
 
--- Remove the game's slot IP/category restriction so ANY collectible can be equipped into
--- ANY slot AND saved to profile (RestoreSlotEntryFromProfile then restores our pick =
--- persists). Patches PFXCollectibleSlotComponent::ChangeSlotEntry (sub_4F1B00C): right
--- after its station-null check at libUnreal+0x4F1B054, branch straight to the accept+save
--- path at +0x4F1B134, skipping the category + IP validation.
---   original @+0x4F1B054: LDR W8,[X23,#0x310]  = 0xB94312E8
---   patched:              B  0x4F1B134         = 0x14000038   (rel +0xE0)
--- Written via /proc/self/mem (bypasses the RO code page). Re-applied per game session
--- (the .so is fresh on restart). VERIFIED live: a cross-IP entry then persists.
--- Also patches out the SINGLE-INSTANCE DUPLICATE EVICTION in the profile-save function
--- sub_4F1A5A0: at libUnreal+0x4F1A7EC it reads the collectible's single-instance flag
--- (LDRB W9,[X26,#0x91]) and `CBZ W9, loc_4F1AA1C` skips building the evict-list only when
--- the flag is 0. We force that branch UNCONDITIONAL (B loc_4F1AA1C = 0x1400008C, was
--- 0x34001189) so the evict-list is NEVER built -> the same collectible can sit in multiple
--- slots without the game clearing the others. VERIFIED live: dup kept in both slots.
+-- Follow the live ChangeSlotEntry UFunction thunk to its native implementation.
+-- Locate the accept/save path and the save routine by their instruction shapes,
+-- then replace only the validated category/IP and duplicate-eviction branches.
+-- This survives function RVA movement and never writes the old APK's offsets.
 local function patch_slot_ip_restriction()
     if _G._RAND_IP_PATCHED then return true end
     local base = (_G.PFXCore and _G.PFXCore.base and _G.PFXCore.base()) or 0
     if not (type(base) == "number" and base > 0x1000) then return false end
-    pcall(function() if _G.PFXCore.unharden then _G.PFXCore.unharden() end end)
-    -- idempotent single-dword patch; only writes if the bytes match the expected original
-    local function patch1(off, orig, new, label)
-        local addr = base + off
-        local cur = 0; pcall(function() cur = MemReadU32(addr) end)
-        if cur == new then return true end
-        if cur ~= orig then
-            Log(TAG .. string.format(": %s patch SKIPPED — unexpected 0x%08X @+0x%X (game updated?)", label, cur, off))
-            return false
+    local function branch_target(site, word, bits)
+        local mask = (1 << bits) - 1
+        local imm = word & mask
+        if imm >= (1 << (bits - 1)) then imm = imm - (1 << bits) end
+        return site + imm * 4
+    end
+    local function bl_target(site, word)
+        if (word & 0xFC000000) ~= 0x94000000 then return nil end
+        return branch_target(site, word, 26)
+    end
+    local function patch_branch(site, original, destination)
+        local delta = (destination - site) // 4
+        if delta < -(1 << 25) or delta >= (1 << 25) then return false end
+        local replacement = 0x14000000 | (delta & 0x03FFFFFF)
+        if MemReadU32(site) == replacement then return true end
+        if MemReadU32(site) ~= original then return false end
+        MemWriteU32(site, replacement)
+        return MemReadU32(site) == replacement
+    end
+    local ok, result = pcall(function()
+        if not UFunctionMethods or not UFunctionMethods.GetNativeFunc then return "no UFunction API" end
+        local func = StaticFindObject("/Script/PinballFX_VR.PFXCollectibleSlotComponent.ChangeSlotEntry")
+        if not func then return "ChangeSlotEntry unavailable" end
+        local thunk = PtrToInt(UFunctionMethods.GetNativeFunc(func))
+        if type(thunk) ~= "number" or thunk < base then return "invalid thunk" end
+
+        local impl, impl_hits = nil, 0
+        for off = 4, 0x130, 4 do
+            local site = thunk + off
+            if MemReadU32(site - 4) == 0xF9001288 and MemReadU32(site + 4) == 0xF94016A8 then
+                local candidate = bl_target(site, MemReadU32(site))
+                if candidate and candidate >= base and candidate < base + 0x8000000
+                    and MemReadU32(candidate) == 0xD101C3FF then
+                    impl, impl_hits = candidate, impl_hits + 1
+                end
+            end
         end
-        pcall(function() MemWriteU32(addr, new) end)
-        local now = 0; pcall(function() now = MemReadU32(addr) end)
-        return now == new
+        if impl_hits ~= 1 then return "ChangeSlotEntry native match=" .. impl_hits end
+
+        local ip_site, ip_dest, ip_hits = nil, nil, 0
+        for off = 0x40, 0x100, 4 do
+            local site = impl + off
+            if MemReadU32(site - 8) == 0xF9415295
+                and MemReadU32(site - 4) == 0xB4000B15
+                and MemReadU32(site) == 0xB942C2A8 then
+                ip_site, ip_hits = site, ip_hits + 1
+            end
+        end
+        for off = 0x100, 0x1A0, 4 do
+            local site = impl + off
+            if MemReadU32(site) == 0xAA1403E0
+                and MemReadU32(site + 4) == 0xF9015E81
+                and MemReadU32(site + 8) == 0xAA0103F5 then
+                ip_dest = site
+                break
+            end
+        end
+        if ip_hits ~= 1 or not ip_dest then return "IP accept path not unique" end
+
+        local save, save_hits = nil, 0
+        for off = 0x140, 0x1C0, 4 do
+            local site = impl + off
+            if MemReadU32(site - 4) == 0xB90013EB
+                and MemReadU32(site + 4) == 0xF94016C8 then
+                local candidate = bl_target(site, MemReadU32(site))
+                if candidate and candidate >= base and candidate < base + 0x8000000
+                    and MemReadU32(candidate) == 0xD10383FF then
+                    save, save_hits = candidate, save_hits + 1
+                end
+            end
+        end
+        if save_hits ~= 1 then return "profile save native match=" .. save_hits end
+
+        local dup_site, dup_orig, dup_dest, dup_hits = nil, nil, nil, 0
+        for off = 0x1D0, 0x280, 4 do
+            local site = save + off
+            if MemReadU32(site - 0x14) == 0x39428728 then
+                local word = MemReadU32(site)
+                if (word & 0x7F00001F) == 0x34000008 then
+                    local imm = (word >> 5) & 0x7FFFF
+                    if imm >= 0x40000 then imm = imm - 0x80000 end
+                    local destination = site + imm * 4
+                    if MemReadU32(destination) == 0xF9400276 then
+                        dup_site, dup_orig, dup_dest, dup_hits = site, word, destination, dup_hits + 1
+                    end
+                end
+            end
+        end
+        if dup_hits ~= 1 then return "duplicate eviction branch match=" .. dup_hits end
+
+        pcall(function() if _G.PFXCore.unharden then _G.PFXCore.unharden() end end)
+        local ip_ok = patch_branch(ip_site, 0xB942C2A8, ip_dest)
+        local dup_ok = patch_branch(dup_site, dup_orig, dup_dest)
+        _G._RAND_IP_PATCHED = ip_ok
+        Log(TAG .. string.format(": native slot patches IP=%s duplicate=%s (impl=+0x%X)",
+            tostring(ip_ok), tostring(dup_ok), impl - base))
+        return ip_ok and dup_ok
+    end)
+    if not ok then
+        Log(TAG .. ": native slot patch error: " .. tostring(result))
+        return false
     end
-    -- (1) IP/category restriction in ChangeSlotEntry -> branch to the accept+save path
-    local ok1 = patch1(0x4F1B054, 0xB94312E8, 0x14000038, "IP-restriction")
-    -- (2) single-instance duplicate eviction in the save fn -> skip building the evict-list
-    local ok2 = patch1(0x4F1A7EC, 0x34001189, 0x1400008C, "dup-eviction")
-    if ok1 then
-        _G._RAND_IP_PATCHED = true
-        Log(TAG .. string.format(": PATCHED — any collectible persists in any slot; duplicates allowed (evict-patch=%s)", tostring(ok2)))
-        return true
+    if result ~= true and not _G._RAND_PATCH_DIAG_LOGGED then
+        _G._RAND_PATCH_DIAG_LOGGED = true
+        Log(TAG .. ": native slot patch pending: " .. tostring(result))
     end
-    return false
+    return result == true
 end
 
 -- IP KEY of an entry. With the restriction patched out (patch_slot_ip_restriction), IP no
@@ -995,7 +1143,7 @@ local function pick_same_ip(cID, ipkey, excludeKey)
     if not cands or #cands == 0 then return nil end
     if not _cyclesByIP[cID] then _cyclesByIP[cID] = {} end
     local c = _cyclesByIP[cID][ipkey]
-    if not c then c = make_cycle_state(cands, entry_key); _cyclesByIP[cID][ipkey] = c end
+    if not c then c = make_cycle_state(cands, cached_entry_key); _cyclesByIP[cID][ipkey] = c end
     return take_from_cycle(c, excludeKey) or cands[math.random(#cands)]
 end
 
@@ -1186,7 +1334,14 @@ local function scramble_all_slots(incremental)
             for i = startIdx, endIdx do
                 local work = workList[i]
                 if work and is_live(work.slot) and is_live(work.entry) then
-                    if swap_slot_entry(work.slot, work.entry) then
+                    local swapStart = os.clock()
+                    local swapped = swap_slot_entry(work.slot, work.entry)
+                    local swapMs = (os.clock() - swapStart) * 1000
+                    if swapMs > 16 then
+                        Log(TAG .. string.format(": slow slot swap %.1f ms slot=%s entry=%s",
+                            swapMs, name_of(work.slot), name_of(work.entry)))
+                    end
+                    if swapped then
                         batchOk = batchOk + 1
                         if work.isEmpty then batchEmpty = batchEmpty + 1 end
                     else
@@ -1487,28 +1642,21 @@ local XARCADE_CLASSES = {"BP_XArcadePromo_C"}
 local xarcadeTotalDestroyed = 0
 
 local function destroy_xarcade_actor(a)
+    local started = os.clock()
     if not is_live(a) then return false end
-    pcall(function()
-        local allComps = a:Call("K2_GetComponentsByClass", FindClass("ActorComponent"))
-        if allComps then
-            for _, comp in ipairs(allComps) do
-                pcall(function() comp:Set("bVisible", false) end)
-                pcall(function() comp:Set("CastShadow", false) end)
-                pcall(function() comp:Set("bCastDynamicShadow", false) end)
-                pcall(function() comp:Set("bCastStaticShadow", false) end)
-                pcall(function() comp:Set("bAffectsWorld", false) end)
-                pcall(function() comp:Set("Intensity", 0) end)
-            end
-        end
-    end)
     local apath = "?"
     pcall(function() apath = a:GetPathName() end)
-    Log(TAG .. ": [XArcade promo] DESTROYING: " .. apath)
+    local before_hide = os.clock()
     pcall(function() a:Call("SetActorHiddenInGame", true) end)
+    local before_collision = os.clock()
     pcall(function() a:Call("SetActorEnableCollision", false) end)
-    pcall(function() a:Set("bActorEnableCollision", false) end)
-    pcall(function() a:Call("K2_SetActorLocation", {X=0, Y=0, Z=-50000}, false, false) end)
-    pcall(function() a:Call("K2_DestroyActor") end)
+    local finished = os.clock()
+    Log(TAG .. string.format(": [XArcade promo] hidden %s total=%.1fms hide=%.1fms collision=%.1fms",
+        apath, (finished - started) * 1000, (before_collision - before_hide) * 1000,
+        (finished - before_collision) * 1000))
+    -- Destroying or teleporting the streamed promo actor synchronously caused
+    -- a measured 1.13 s game-thread stall. Hidden + no collision has the same
+    -- visible effect and preserves the streamed level's ownership/lifetime.
     xarcadeTotalDestroyed = xarcadeTotalDestroyed + 1
     return true
 end
@@ -1618,6 +1766,34 @@ local initDone = false
 local pollCount = 0
 local prevSlots, prevRestores, prevPool = -1, -1, -1
 local stableStreak = 0
+local entryCountPending, entryCountReady = false, nil
+local function poll_entry_count()
+    if entryCountReady ~= nil then
+        local result = entryCountReady
+        entryCountReady = nil
+        return result
+    end
+    if entryCountPending then return nil end
+    if not FindAllOfSlice then
+        local all = FindAllOf("PFXCollectibleEntry", true)
+        return all and #all or 0
+    end
+    entryCountPending = true
+    local cursor, count = 0, 0
+    local function step()
+        if _G._RAND_GEN ~= MY_GEN then entryCountPending = false; return end
+        local part = FindAllOfSlice("PFXCollectibleEntry", cursor, 512, true)
+        count = count + #(part.items or {})
+        cursor = part.next
+        if part.done then
+            entryCountReady, entryCountPending = count, false
+        else
+            ExecuteWithDelay(16, step)
+        end
+    end
+    ExecuteWithDelay(16, step)
+    return nil
+end
 
 LoopAsync(3000, function()
     if _G._RAND_GEN ~= MY_GEN then return true end   -- superseded by a reload
@@ -1659,8 +1835,8 @@ LoopAsync(3000, function()
     end)
     local poolTotal = shared and #shared or 0
     if poolTotal == 0 and (tablesReady or pollCount >= 15) then
-        local raw = FindAllOf("PFXCollectibleEntry", true)
-        poolTotal = raw and #raw or 0
+        poolTotal = poll_entry_count()
+        if poolTotal == nil then return false end
     end
     if poolTotal == 0 then
         stableStreak = 0
@@ -1795,6 +1971,7 @@ LoopAsync(8000, function()
     if not initDone then return false end
     if not hub_active() then                          -- in a table: pause, and force a
         autoSkip = 0; lastCab, lastSlots = -1, -1      -- fresh scan on return (hub reloads)
+        _slots_cache_t = -1
         return false
     end
     if autoWarmup > 0 then autoWarmup = autoWarmup - 1; return false end
@@ -1826,8 +2003,8 @@ LoopAsync(8000, function()
     -- build_entry_pool reflects on entries (GetEntryID/GetClassName/Get) and takes an
     -- UNCATCHABLE SIGSEGV on half-streamed ones, so rebuild only once the raw entry
     -- count holds steady across two ticks. Raw counts are FindAllOf-#-only (no reflection).
-    local raw = FindAllOf("PFXCollectibleEntry", true)
-    local er = raw and #raw or 0
+    local er = poll_entry_count()
+    if er == nil then return false end
     if er ~= lastEntryRaw then                 -- entries mid-stream: wait a tick, retry
         lastEntryRaw = er; idleStreak = 0; autoSkip = 0
         return false

@@ -1099,15 +1099,17 @@ def install_mod(game: str = "", source: str = "", name: str = "", enable: bool =
         except AdbError:
             lines.append("(game not running — installed on disk; loads on next launch)")
             return "\n".join(lines)
-        rep = bridge_send({"cmd": "load_mod", "name": mod_name}, timeout=12)
+        # Prefer reload: load_mod reports an already-loaded mod as an OK reply,
+        # which previously made this tool claim success without applying edits.
+        rep = bridge_send({"cmd": "reload_mod", "name": mod_name}, timeout=12)
         if isinstance(rep, dict) and rep.get("ok"):
-            lines.append("loaded: %s" % rep.get("result"))
+            lines.append("reloaded: %s" % rep.get("result"))
         else:
-            rep2 = bridge_send({"cmd": "reload_mod", "name": mod_name}, timeout=12)
+            rep2 = bridge_send({"cmd": "load_mod", "name": mod_name}, timeout=12)
             if isinstance(rep2, dict) and rep2.get("ok"):
-                lines.append("reloaded: %s" % rep2.get("result"))
+                lines.append("loaded: %s" % rep2.get("result"))
             else:
-                err = rep.get("error") if isinstance(rep, dict) else rep
+                err = rep2.get("error") if isinstance(rep2, dict) else rep2
                 lines.append("load failed live (installed on disk though): %s" % err)
     return "\n".join(lines)
 

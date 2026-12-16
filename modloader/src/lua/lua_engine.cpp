@@ -41,6 +41,19 @@ namespace lua_engine
 
     static LuaMemTracker s_mem_tracker;
 
+    size_t memory_bytes()
+    {
+        return s_mem_tracker.current.load(std::memory_order_relaxed);
+    }
+
+    static void release_lua_bytes(LuaMemTracker *tracker, size_t bytes)
+    {
+        size_t current = tracker->current.load(std::memory_order_relaxed);
+        while (!tracker->current.compare_exchange_weak(
+            current, current > bytes ? current - bytes : 0,
+            std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    }
+
     static void *limited_lua_alloc(void *ud, void *ptr, size_t osize, size_t nsize)
     {
         auto *tracker = static_cast<LuaMemTracker *>(ud);
@@ -53,36 +66,37 @@ namespace lua_engine
             // Free
             if (real_osize > 0)
             {
-                tracker->current.fetch_sub(real_osize, std::memory_order_relaxed);
+                release_lua_bytes(tracker, real_osize);
             }
             free(ptr);
             return nullptr;
         }
 
-        // Check if new allocation would exceed the limit
+        // Reserve growth before realloc. A check followed by fetch_add lets
+        // concurrent Lua allocations each pass the limit independently.
+        size_t reserved = 0;
         if (nsize > real_osize)
         {
-            size_t needed = nsize - real_osize;
+            reserved = nsize - real_osize;
             size_t cur = tracker->current.load(std::memory_order_relaxed);
-            if (cur + needed > LuaMemTracker::LIMIT)
-            {
-                // Refuse allocation → Lua raises "not enough memory" error
-                return nullptr;
-            }
+            do {
+                if (cur > LuaMemTracker::LIMIT || reserved > LuaMemTracker::LIMIT - cur)
+                    return nullptr; // Lua raises "not enough memory"
+            } while (!tracker->current.compare_exchange_weak(
+                cur, cur + reserved,
+                std::memory_order_relaxed, std::memory_order_relaxed));
         }
 
         void *newptr = realloc(ptr, nsize);
         if (newptr)
         {
-            if (nsize > real_osize)
+            if (real_osize > nsize)
             {
-                tracker->current.fetch_add(nsize - real_osize, std::memory_order_relaxed);
-            }
-            else if (real_osize > nsize)
-            {
-                tracker->current.fetch_sub(real_osize - nsize, std::memory_order_relaxed);
+                release_lua_bytes(tracker, real_osize - nsize);
             }
         }
+        else if (reserved)
+            release_lua_bytes(tracker, reserved);
         return newptr;
     }
 
@@ -104,16 +118,19 @@ namespace lua_engine
             return true;
         }
 
-        s_lua = new sol::state();
+        // Create Lua with the limited allocator from its very first byte.
+        // Installing it later via lua_setallocf leaves the state's startup
+        // allocations untracked; freeing one of those can undercount live Lua
+        // memory and defeat the cap.
+        s_mem_tracker.current.store(0, std::memory_order_relaxed);
+        s_lua = new sol::state(sol::default_at_panic, limited_lua_alloc, &s_mem_tracker);
         if (!s_lua)
         {
             logger::log_error("LUA", "Failed to allocate Lua state");
             return false;
         }
 
-        // Install memory-limited allocator to prevent OOM from malicious/buggy Lua code
-        // Existing allocations from sol::state() constructor are negligible (~few KB)
-        lua_setallocf(s_lua->lua_state(), limited_lua_alloc, &s_mem_tracker);
+        // The allocator now covers the state constructor and all libraries.
         logger::log_info("LUA", "Memory-limited allocator installed (limit: %zu MB)",
                          LuaMemTracker::LIMIT / (1024 * 1024));
 
@@ -379,6 +396,13 @@ SharedAPI = {}
     sol::environment create_mod_environment(const std::string &mod_name)
     {
         sol::environment env(*s_lua, sol::create, s_lua->globals());
+
+        // Keep error boundaries local to each mod. A corrupted/shared global
+        // pcall must not turn a later callback's guard into a numeric call.
+        // These are references to the original Lua library functions, captured
+        // before any mod code runs; the remaining standard library is inherited.
+        env["pcall"] = s_lua->globals()["pcall"];
+        env["xpcall"] = s_lua->globals()["xpcall"];
 
         // Set mod-specific globals
         env["MOD_NAME"] = mod_name;

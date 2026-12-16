@@ -62,6 +62,13 @@ local function ctx_obj(obj)
     return nil
 end
 
+local function widget_address(obj)
+    local inner = ctx_obj(obj)
+    if not inner then return 0 end
+    local ok, addr = pcall(function() return PtrToInt(inner:GetAddress()) end)
+    return ok and addr or 0
+end
+
 local function set_button_text(btn, text)
     if not is_live(btn) then return false end
     -- FText conversion invokes ProcessEvent. Run it after startup on the game
@@ -86,6 +93,7 @@ local log_states_on = true
 
 local action_buttons = {}  -- [idx] = widget object (for syncing display)
 local name_to_idx    = {}  -- [widget:GetName() string] = idx  (O(1), string-keyed)
+local addr_to_idx    = {}  -- [native UObject address] = idx (works with unnamed entries)
 local syncing_guard  = {}  -- [widget_name string] = true while programmatically syncing
 
 local click_stats = { hits=0, actions=0, misses=0, last_id="", last_src="" }
@@ -96,6 +104,16 @@ local click_stats = { hits=0, actions=0, misses=0, last_id="", last_src="" }
 -- == Score stepper state (compact: one Amount selector + / - buttons) ========─
 local SCORE_AMOUNTS = { {"1M", 1000000}, {"10M", 10000000}, {"100M", 100000000}, {"1B", 1000000000}, {"10B", 10000000000}, {"100B", 100000000000} }
 local score_sel = 2   -- default: 10M
+local native_cat_sel, native_action_sel = 1, 1
+local function native_category()
+    local api = rawget(_G, "PFX_NativeCheats")
+    return api and api.cat_order and api.cat_order[native_cat_sel], api
+end
+local function native_action()
+    local cat, api = native_category()
+    local actions = api and cat and api.categories and api.categories[cat]
+    return actions and actions[native_action_sel], actions
+end
 local function score_api() return rawget(_G, "PFX_ScoreControl") end
 local function score_amt() return SCORE_AMOUNTS[score_sel][2] end
 local function score_apply(sign)
@@ -405,6 +423,68 @@ local ACTIONS = {
             return "Rand Hub: PFX_Rand not loaded"
         end,
     },
+    { id="hdr_more", header=true, label="== MORE MODS ==" },
+    { id="move_speed", label=function()
+          local c=rawget(_G,"_MOVE_CFG"); return "Walk Speed: "..tostring(c and c.SPEED or "?").." (tap)" end,
+      fn=function()
+          local c=rawget(_G,"_MOVE_CFG"); local api=rawget(_G,"PFX_Movement")
+          if not (c and api) then return "Movement unavailable" end
+          local steps={200,300,400,600,800}; local next_speed=steps[1]
+          for i,v in ipairs(steps) do if c.SPEED<=v then next_speed=steps[i%#steps+1]; break end end
+          api.set_speed(next_speed); return "Walk Speed: "..next_speed
+      end },
+    { id="turn_speed", label=function()
+          local c=rawget(_G,"_MOVE_CFG"); return "Turn Speed: "..tostring(c and c.ROT or "?").." (tap)" end,
+      fn=function()
+          local c=rawget(_G,"_MOVE_CFG"); local api=rawget(_G,"PFX_Movement")
+          if not (c and api) then return "Movement unavailable" end
+          local steps={50,100,150,200}; local next_speed=steps[1]
+          for i,v in ipairs(steps) do if c.ROT<=v then next_speed=steps[i%#steps+1]; break end end
+          api.set_rot(next_speed); return "Turn Speed: "..next_speed
+      end },
+    { id="no_tunnel", toggle=true, label="No Comfort Tunnel",
+      fn=function(on)
+          local api=rawget(_G,"PFX_Movement")
+          if api then api.set_tunnel_off(on); return "No Tunnel: "..tostring(on) end
+          return "Movement unavailable"
+      end },
+    { id="no_tilt", toggle=true, label="No Tilt",
+      fn=function(on)
+          local api=rawget(_G,"PFX_NoTilt")
+          if api then api.set_enabled(on); return "No Tilt: "..tostring(on) end
+          return "NoTilt unavailable"
+      end },
+    { id="pres_activate", label="Activate Table Preservation",
+      fn=function()
+          local api=rawget(_G,"PFX_Preservation")
+          if not api then return "Preservation unavailable" end
+          if api.is_active and api.is_active() then return "Preservation already active" end
+          return "Preservation: "..tostring(api.activate())
+      end },
+    { id="hdr_native", header=true, label="== NATIVE CHEATS ==" },
+    { id="native_cat", label=function()
+          local cat=select(1,native_category()); return "Category: "..tostring(cat or "loading").." (tap)" end,
+      fn=function()
+          local api=rawget(_G,"PFX_NativeCheats")
+          if not (api and api.cat_order and #api.cat_order>0) then return "Native Cheats unavailable" end
+          native_cat_sel=native_cat_sel%#api.cat_order+1; native_action_sel=1
+          return "Category: "..api.cat_order[native_cat_sel]
+      end },
+    { id="native_action", label=function()
+          local a=native_action(); return "Action: "..tostring(a and a.label or "none").." (tap)" end,
+      fn=function()
+          local _,actions=native_action()
+          if not (actions and #actions>0) then return "No actions" end
+          native_action_sel=native_action_sel%#actions+1
+          return "Action: "..actions[native_action_sel].label
+      end },
+    { id="native_run", label="Run Selected Native Cheat",
+      fn=function()
+          local a=native_action(); local api=rawget(_G,"PFX_NativeCheats")
+          if not (a and api) then return "No action selected" end
+          local ok,msg=api.run(a.id)
+          return tostring(a.label)..": "..tostring(ok and (msg or "OK") or (msg or "failed"))
+      end },
 }
 
 
@@ -448,6 +528,11 @@ local function action_toggle_state(idx)
         local oapi = rawget(_G, "PFX_Operator")
         if oapi and oapi.door_on then local ok,v = pcall(oapi.door_on); if ok then return not not v end end
         return false
+    elseif id == "no_tunnel" then
+        local c=rawget(_G,"_MOVE_CFG"); return c and c.TUNNEL or false
+    elseif id == "no_tilt" then
+        local n=rawget(_G,"PFX_NoTilt")
+        return n and n.is_enabled and n.is_enabled() or false
     end
     return false
 end
@@ -461,7 +546,9 @@ local function sync_switcher_widget(idx, widget)
     local target = on and 1 or 0
     local nm = ""
     pcall(function() nm = btn:GetName() end)
-    if nm ~= "" then syncing_guard[nm] = true end
+    local key = widget_address(btn)
+    if key == 0 then key = nm end
+    if key ~= 0 and key ~= "" then syncing_guard[key] = true end
     pcall(function()
         local os = btn:Get("OptionSwitcher")
         if is_live(os) then
@@ -471,7 +558,7 @@ local function sync_switcher_widget(idx, widget)
         pcall(function() btn:Set("SelectedOptionIndex", target) end)
         pcall(function() btn:Call("UpdateSelection") end)
     end)
-    if nm ~= "" then syncing_guard[nm] = nil end
+    if key ~= 0 and key ~= "" then syncing_guard[key] = nil end
 end
 
 -- Refresh every OTHER dynamic (function-label) button so shared state — e.g. the
@@ -540,9 +627,21 @@ local function rename_legal_button_on(w)
     if not is_live(w) then return end
     local lb = get_legal_button(w)
     if not lb then return end
-    set_button_text(lb, "MODS")
+    local current = nil
+    pcall(function() current = tostring(lb:Get("Button Title Text")) end)
+    if current ~= "MODS" then set_button_text(lb, "MODS") end
     clear_button_icon(lb)
     pcall(function() lb:Call("SetHasNotificationMark", true) end)
+end
+
+local function rename_debug_button_on(w)
+    if not is_live(w) then return end
+    local btn = nil
+    pcall(function() btn = w:Get("WBP_Button_PP") end)
+    if not is_live(btn) then return end
+    local current = nil
+    pcall(function() current = tostring(btn:Get("Button Title Text")) end)
+    if current ~= "DEBUG" then set_button_text(btn, "DEBUG") end
 end
 
 local function rename_legal_button_all()
@@ -619,14 +718,16 @@ local function build_mod_panel_on(w)
         if not is_live(widget) then return end
         local nm = ""
         pcall(function() nm = widget:GetName() end)
-        if nm == "" then
-            Log(TAG .. ": build: widget for idx=" .. idx .. " has no name — will not dispatch")
+        local addr = widget_address(widget)
+        if addr == 0 and nm == "" then
+            Log(TAG .. ": build: widget for idx=" .. idx .. " has no identity — will not dispatch")
             return
         end
-        name_to_idx[nm] = idx
+        if addr ~= 0 then addr_to_idx[addr] = idx end
+        if nm ~= "" then name_to_idx[nm] = idx end
         action_buttons[idx] = widget
         registered = registered + 1
-        Log(TAG .. ": build: idx=" .. idx .. " id=" .. ACTIONS[idx].id .. " name=" .. nm)
+        Log(TAG .. ": build: idx=" .. idx .. " id=" .. ACTIONS[idx].id .. " name=" .. nm .. " addr=" .. addr)
     end
 
     -- Title banner
@@ -780,6 +881,125 @@ local function build_all_panels()
     return n
 end
 
+-- The gear on the wrist menu is a different widget from the Legal tab.
+-- Present the existing MODS panel as soon as Settings opens. Reuse a built
+-- panel instead of clearing and recreating six widget trees on every click.
+local function show_mod_panels()
+    rename_legal_button_all()
+    local all = FindAllOf("WBP_WristMenuSettings_C") or {}
+    local shown = 0
+    for _, settings in ipairs(all) do
+        if is_live(settings) then
+            local llc = get_llc(settings)
+            local count = 0
+            if is_live(llc) then pcall(function() count = llc:Call("GetChildrenCount") or 0 end) end
+            if count < #ACTIONS then pcall(build_mod_panel_on, settings) end
+            local switcher = settings:Get("SubmenuSwitcher")
+            if is_live(switcher) and is_live(llc) then
+                local n = switcher:Call("GetNumWidgets") or 0
+                for i = 0, n - 1 do
+                    local child = switcher:Call("GetWidgetAtIndex", i)
+                    if is_live(child) and child:GetName() == llc:GetName() then
+                        switcher:Call("SetActiveWidgetIndex", i)
+                        shown = shown + 1
+                        break
+                    end
+                end
+            end
+        end
+    end
+    Log(TAG .. ": Settings gear opened MODS on " .. shown .. " instance(s)")
+end
+
+-- The shipped Personal Data page is a VerticalBox inside the settings scroll
+-- view. Populate it with the full native debug catalog, one row per action.
+local debug_buttons = {}
+local debug_panel_ids = {}
+local function active_settings()
+    local wrist = nil
+    pcall(function() wrist = FindFirstOf("BP_WristMenu_C") end)
+    if not is_live(wrist) then return nil end
+    local actor = nil
+    pcall(function() actor = wrist:Get("SubmenuSettings") end)
+    if not is_live(actor) then return nil end
+    local component = nil
+    pcall(function() component = actor:Get("Widget") end)
+    if not is_live(component) then return nil end
+    local widget = nil
+    pcall(function() widget = component:Call("GetUserWidgetObject") end)
+    return is_live(widget) and widget or nil
+end
+local function debug_panel_of(settings)
+    local switcher = nil
+    pcall(function() switcher = settings:Get("SubmenuSwitcher") end)
+    if not is_live(switcher) then return nil end
+    local count = 0
+    pcall(function() count = switcher:Call("GetNumWidgets") or 0 end)
+    for i = 0, count - 1 do
+        local child = nil
+        pcall(function() child = switcher:Call("GetWidgetAtIndex", i) end)
+        if is_live(child) and child:GetName() == "PPContainer" then return child end
+    end
+    return nil
+end
+
+local function build_debug_panel_on(settings)
+    if not is_live(settings) then return false end
+    local api = rawget(_G, "PFX_NativeCheats")
+    if not (api and api.cat_order and api.categories) then return false end
+    local panel = debug_panel_of(settings)
+    if not is_live(panel) then return false end
+    local panel_id = widget_address(panel)
+    if panel_id ~= 0 and debug_panel_ids[panel_id] then return true end
+    local pc = nil
+    pcall(function() pc = FindFirstOf("BP_PlayerController_C") end)
+    if not is_live(pc) then return false end
+    pcall(function() panel:Call("ClearChildren") end)
+    local rows = { {label="DEBUG  |  " .. #api.actions .. " actions", header=true} }
+    for _, category in ipairs(api.cat_order) do
+        rows[#rows + 1] = {label="== " .. category .. " ==", header=true}
+        for _, action in ipairs(api.categories[category] or {}) do
+            rows[#rows + 1] = {label=action.label, id=action.id}
+        end
+    end
+    if panel_id ~= 0 then debug_panel_ids[panel_id] = true end
+    local build_gen = _G._PFX_MODMENU_GEN
+    for index, row in ipairs(rows) do
+        ExecuteInGameThreadWithDelay(math.floor((index - 1) / 4) * 16, function()
+            if _G._PFX_MODMENU_GEN ~= build_gen or not is_live(panel) then return end
+            local btn = nil
+            pcall(function() btn = CreateWidget("WBP_Button_Default_C", pc) end)
+            if not is_live(btn) then return end
+            pcall(function() panel:Call("AddChild", btn) end)
+            clear_button_icon(btn)
+            set_button_text(btn, row.label)
+            if row.header then
+                pcall(function() btn:Set("IsEnabled", false) end)
+            else
+                local addr = widget_address(btn)
+                if addr ~= 0 then debug_buttons[addr] = {id=row.id, label=row.label, widget=btn} end
+            end
+        end)
+    end
+    Log(TAG .. ": DEBUG scroll list scheduled on " .. settings:GetName() .. " rows=" .. #rows)
+    return true
+end
+
+local function debug_click(info)
+    local api = rawget(_G, "PFX_NativeCheats")
+    if not (api and api.run and info and info.id) then return end
+    local ran, ok, message = pcall(api.run, info.id)
+    Log(TAG .. ": DEBUG " .. info.id .. " -> " .. tostring(ran and ok) .. " " .. tostring(message))
+    if is_live(info.widget) then
+        local feedback = ran and ok and ("OK: " .. info.label)
+            or ("FAILED: " .. tostring(message or "unknown error"))
+        set_button_text(info.widget, feedback:sub(1, 72))
+        ExecuteInGameThreadWithDelay(2000, function()
+            if is_live(info.widget) then set_button_text(info.widget, info.label) end
+        end)
+    end
+end
+
 -- ============================================================================
 -- HOOKS
 -- All wrapped in pcall; errors are logged, not swallowed silently.
@@ -788,9 +1008,8 @@ end
 -- Construct: rename Legal→MODS
 local ok, err = pcall(function()
     RegisterHook("WBP_WristMenuSettings_C:Construct", function(ctx)
-        -- Construct fires once for each Settings instance. A global UObject
-        -- scan on every Construct caused repeated startup frame stalls.
-        pcall(rename_legal_button_on, ctx_obj(ctx))
+        -- The game is still constructing its widget tree here. Defer all UI
+        -- mutations until the user opens the wrist menu.
     end)
 end)
 Log(TAG .. ": Construct hook: " .. (ok and "OK" or ("FAILED: " .. tostring(err))))
@@ -818,11 +1037,18 @@ Log(TAG .. ": OnSubmenuButtonClicked hook: " .. (ok2 and "OK" or ("FAILED: " .. 
 -- SelectStartingCategory
 local ok3, err3 = pcall(function()
     RegisterHook("WBP_WristMenuSettings_C:SelectStartingCategory", function(ctx)
-        local settings = ctx_obj(ctx)
-        if is_live(settings) then pcall(function() build_mod_panel_on(settings) end) end
+        -- A category can be selected during boot, before the widget is ready.
     end)
 end)
 Log(TAG .. ": SelectStartingCategory hook: " .. (ok3 and "OK" or ("FAILED: " .. tostring(err3))))
+
+pcall(function()
+    RegisterHook("BP_WristMenu_C:Open", function()
+        ExecuteInGameThreadWithDelay(200, function()
+            pcall(rename_legal_button_all)
+        end)
+    end)
+end)
 
 -- == WBP_Button_Default_C CLICK ==============================================
 -- PE trace confirmed: BndEvt functions DO go through ProcessEvent when the
@@ -836,6 +1062,25 @@ local ok4, err4 = pcall(function()
             local nm = ctx_name(ctx)
             Log(TAG .. ": BTN_CLICK nm=[" .. nm .. "] hits=" .. click_stats.hits)
 
+            local debug_kind = debug_buttons[widget_address(ctx)]
+            if debug_kind then
+                debug_click(debug_kind)
+                return
+            end
+
+            if nm == "WBP_Button_PP" then
+                local settings = active_settings()
+                if settings then pcall(build_debug_panel_on, settings) end
+                return
+            end
+
+            if nm == "Button_Settings" then
+                ExecuteInGameThreadWithDelay(150, function()
+                    pcall(show_mod_panels)
+                end)
+                return
+            end
+
             if nm == "WBP_Button_Legal" then
                 ExecuteInGameThreadWithDelay(80, function()
                     pcall(rename_legal_button_all)
@@ -844,7 +1089,7 @@ local ok4, err4 = pcall(function()
                 return
             end
 
-            local idx = name_to_idx[nm]
+            local idx = addr_to_idx[widget_address(ctx)] or name_to_idx[nm]
             if not idx then
                 click_stats.misses = click_stats.misses + 1
                 Log(TAG .. ": BTN_CLICK miss: nm=[" .. nm .. "] (not a mod menu button)")
@@ -857,18 +1102,58 @@ local ok4, err4 = pcall(function()
 end)
 Log(TAG .. ": WBP_Button_Default_C click hook: " .. (ok4 and "OK" or ("FAILED: " .. tostring(err4))))
 
+-- Settings widgets are often constructed before this mod loads, and the
+-- game's RefreshAllSettings can restore the localized "Legal" title later.
+-- Check only six small settings widgets every two seconds; build each debug
+-- page once per widget lifetime and update the title only when it changed.
+_G._PFX_MODMENU_GEN = (_G._PFX_MODMENU_GEN or 0) + 1
+local menu_generation = _G._PFX_MODMENU_GEN
+local watched_settings = FindAllOf("WBP_WristMenuSettings_C") or {}
+if NotifyOnNewObject then
+    pcall(function()
+        NotifyOnNewObject("WBP_WristMenuSettings_C", function(obj)
+            if _G._PFX_MODMENU_GEN == menu_generation then
+                watched_settings[#watched_settings + 1] = obj
+            end
+        end)
+    end)
+end
+LoopAsync(5000, function()
+    if _G._PFX_MODMENU_GEN ~= menu_generation then return true end
+    for _, settings in ipairs(watched_settings) do
+        if is_live(settings) then
+            pcall(rename_legal_button_on, settings)
+            pcall(rename_debug_button_on, settings)
+            local switcher = nil
+            pcall(function() switcher = settings:Get("SubmenuSwitcher") end)
+            if is_live(switcher) then
+                local active = nil
+                pcall(function() active = switcher:Call("GetActiveWidgetIndex") end)
+                if active == 9 then
+                    local llc = get_llc(settings)
+                    local count = 0
+                    if is_live(llc) then pcall(function() count = llc:Call("GetChildrenCount") or 0 end) end
+                    if count < #ACTIONS then pcall(build_mod_panel_on, settings) end
+                end
+            end
+        end
+    end
+    local current = active_settings()
+    if current then pcall(build_debug_panel_on, current) end
+    return false
+end)
+
 -- == WBP_OptionsEntry_C TOGGLE (carousel Type=1) ============================─
 local ok5, err5 = pcall(function()
     RegisterHook("WBP_OptionsEntry_C:HandleSwitcherValueChanged", function(ctx)
         local nm = ctx_name(ctx)
-        Log(TAG .. ": SWITCHER_CHANGE nm=[" .. nm .. "]")
 
-        if syncing_guard[nm] then
-            Log(TAG .. ": SWITCHER_CHANGE guarded, skip")
+        local addr = widget_address(ctx)
+        if syncing_guard[addr ~= 0 and addr or nm] then
             return
         end
 
-        local idx = name_to_idx[nm]
+        local idx = addr_to_idx[addr] or name_to_idx[nm]
         if not idx then return end
         local a = ACTIONS[idx]
         if a and a.selector then
@@ -919,7 +1204,7 @@ local ok6, err6 = pcall(function()
         "WBP_OptionsEntry_C:BndEvt__WBP_OptionsEntry_Slider_K2Node_ComponentBoundEvent_2_OnValueChanged__DelegateSignature",
         function(ctx)
             local nm = ctx_name(ctx)
-            local idx = name_to_idx[nm]
+            local idx = addr_to_idx[widget_address(ctx)] or name_to_idx[nm]
             if not idx then return end
             local a = ACTIONS[idx]
             if not a or not a.slider then return end
@@ -993,12 +1278,6 @@ pcall(function()
         pcall(rename_legal_button_all)
         return TAG .. ": rename attempted"
     end)
-end)
-
--- Hot-reload: rename any already-open Legal buttons immediately
-pcall(function()
-    rename_legal_button_all()
-    Log(TAG .. ": initial rename done")
 end)
 
 -- ============================================================================

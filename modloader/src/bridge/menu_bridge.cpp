@@ -33,6 +33,7 @@ namespace menu_bridge
         {
             int id = 0;
             std::string title;
+            std::string source; // stable originating menu item across hot reloads
             int parent = -1;
             bool has_populate = false;
             sol::function populate;
@@ -40,7 +41,7 @@ namespace menu_bridge
         };
 
         std::recursive_mutex s_mutex;
-        std::unordered_map<int, Item *> s_items;   // leaked for process life (sol refs)
+        std::unordered_map<int, Item *> s_items;
         std::unordered_map<int, Page *> s_pages;
         std::atomic<int> s_next_item{1};
         std::atomic<int> s_next_page{1};   // 0 = root, reserved
@@ -48,6 +49,7 @@ namespace menu_bridge
 
         int s_build_page = -1;             // page a running populate() adds to
         int s_current_page = 0;            // page of the item whose cb is running (parent for navigate)
+        std::string s_current_source;       // mod + label of the invoking item
         int s_pending_nav = 0;             // page C# should navigate to (0 = none)
         std::vector<int> s_invoke_q;       // item ids to run
         std::vector<int> s_repop_q;        // pages to re-populate
@@ -68,10 +70,22 @@ namespace menu_bridge
         void run_populate_locked(Page *pg)
         {
             if (!pg || !pg->has_populate || !pg->populate.valid()) return;
+            // A refresh replaces the page. Release the old Lua callback refs;
+            // otherwise every visit to a dynamic page grows the registry.
+            for (int id : pg->item_ids)
+            {
+                auto it = s_items.find(id);
+                if (it != s_items.end()) { delete it->second; s_items.erase(it); }
+            }
             pg->item_ids.clear();
             int prev = s_build_page;
             s_build_page = pg->id;
-            try { auto r = pg->populate(); (void)r; }
+            try {
+                sol::reference no_handler(pg->populate.lua_state(), sol::lua_nil);
+                sol::protected_function cb(pg->populate, std::move(no_handler));
+                auto r = cb();
+                if (!r.valid()) { sol::error e = r; logger::log_error("MENUBR", "populate(page %d): %s", pg->id, e.what()); }
+            }
             catch (const std::exception &e) { logger::log_error("MENUBR", "populate(page %d): %s", pg->id, e.what()); }
             catch (...) { logger::log_error("MENUBR", "populate(page %d): unknown", pg->id); }
             s_build_page = prev;
@@ -89,7 +103,12 @@ namespace menu_bridge
         for (size_t i = 0; i < root->item_ids.size(); ++i)
         {
             Item *e = item_locked(root->item_ids[i]);
-            if (e && e->mod == mod && e->label == label) { root->item_ids.erase(root->item_ids.begin() + i); break; }
+            if (e && e->mod == mod && e->label == label) {
+                root->item_ids.erase(root->item_ids.begin() + i);
+                s_items.erase(e->id);
+                delete e;
+                break;
+            }
         }
         Item *e = new Item();
         e->id = s_next_item.fetch_add(1);
@@ -110,13 +129,28 @@ namespace menu_bridge
     int navigate(const std::string &name, int parent, sol::function populate)
     {
         std::lock_guard<std::recursive_mutex> lk(s_mutex);
-        Page *pg = new Page();
-        pg->id = s_next_page.fetch_add(1);
-        pg->title = name.empty() ? "Mods" : name;
-        pg->parent = (parent >= 0) ? parent : s_current_page;   // parent = page we navigated FROM
+        const int parent_id = (parent >= 0) ? parent : s_current_page;
+        const std::string title = name.empty() ? "Mods" : name;
+        const std::string source = s_current_source.empty()
+            ? title : s_current_source + "\x1f" + title;
+        Page *pg = nullptr;
+        for (const auto &entry : s_pages) {
+            Page *candidate = entry.second;
+            if (candidate->parent == parent_id && candidate->source == source) {
+                pg = candidate;
+                break;
+            }
+        }
+        if (!pg) {
+            pg = new Page();
+            pg->id = s_next_page.fetch_add(1);
+            pg->parent = parent_id;
+            pg->source = source;
+            s_pages[pg->id] = pg;
+        }
+        pg->title = title;
         pg->has_populate = populate.valid();
         pg->populate = std::move(populate);
-        s_pages[pg->id] = pg;
         run_populate_locked(pg);
         s_pending_nav = pg->id;
         return pg->id;
@@ -224,12 +258,19 @@ namespace menu_bridge
                 if (!e || !e->interactive) continue;
                 cb = e->cb; is_toggle = e->is_toggle;
                 s_current_page = e->page;   // so navigate() from this cb parents to the right page
+                s_current_source = e->mod + "\x1f" + e->label;
                 if (is_toggle) { newstate = !e->state.load(); e->state.store(newstate); }
             }
-            if (!cb.valid()) continue;
-            try { if (is_toggle) { auto r = cb(newstate); (void)r; } else { auto r = cb(); (void)r; } }
+            if (!cb.valid()) { s_current_source.clear(); continue; }
+            try {
+                sol::reference no_handler(cb.lua_state(), sol::lua_nil);
+                sol::protected_function safe_cb(cb, std::move(no_handler));
+                auto r = is_toggle ? safe_cb(newstate) : safe_cb();
+                if (!r.valid()) { sol::error e = r; logger::log_error("MENUBR", "cb(id %d): %s", id, e.what()); }
+            }
             catch (const std::exception &e) { logger::log_error("MENUBR", "cb(id %d): %s", id, e.what()); }
             catch (...) { logger::log_error("MENUBR", "cb(id %d): unknown", id); }
+            s_current_source.clear();
         }
         // Page re-populations (Back / refresh) — rebuild then raise as pending-nav
         for (int page : repops)

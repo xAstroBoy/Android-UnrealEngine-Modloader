@@ -38,6 +38,7 @@
 #include <atomic>
 #include <mutex>
 #include <ctime>
+#include <dlfcn.h>
 
 #include <unistd.h>
 #include <fcntl.h>
@@ -620,21 +621,105 @@ namespace lua_bindings
                 safe_call::execute([&]() {
                     const uint8_t *b = reinterpret_cast<const uint8_t *>(s);
                     size_t len = e - s;
-                    for (size_t off = 0; off + plen <= len && found < cap; off++)
+                    const size_t last = len - plen;
+                    size_t off = 0;
+                    while (off <= last && found < cap)
                     {
-                        if (b[off + anchor] != a0) continue;
+                        // Skip directly between candidate anchor bytes. The old
+                        // byte-by-byte loop cost hundreds of milliseconds per
+                        // absent signature in a large Unreal text segment.
+                        const void *hit = std::memchr(b + off + anchor, a0, last - off + 1);
+                        if (!hit) break;
+                        off = static_cast<const uint8_t *>(hit) - b - anchor;
                         bool ok = true;
                         for (size_t k = 0; k < plen; k++) if (pm[k] && b[off + k] != pb[k]) { ok = false; break; }
-                        if (!ok) continue;
-                        uintptr_t abs = s + off;
-                        std::string mod; uintptr_t rva; ml_sym(mods, abs, mod, rva);
-                        sol::table row = lua.create_table();
-                        row["abs"] = (int64_t)abs; row["module"] = mod; row["off"] = (int64_t)rva;
-                        res[++found] = row;
+                        if (ok)
+                        {
+                            uintptr_t abs = s + off;
+                            std::string mod; uintptr_t rva; ml_sym(mods, abs, mod, rva);
+                            sol::table row = lua.create_table();
+                            row["abs"] = (int64_t)abs; row["module"] = mod; row["off"] = (int64_t)rva;
+                            res[++found] = row;
+                        }
+                        ++off;
                     }
                 }, "AOBScan");
             }
             return res;
+        });
+
+        // NativeStringXrefs(needle, cursor?, budgetBytes?) ->
+        // {string_addr, refs={{abs,off},...}, next, done}. The selected engine
+        // library comes from the game profile. This finds native code sites
+        // that materialize a string address with ARM64 ADRP+ADD, including
+        // stripped functions absent from the reflected SDK. A bounded scan
+        // keeps a mod from blocking the game thread on a huge Unreal image.
+        lua.set_function("NativeStringXrefs", [](sol::this_state ts,
+            const std::string &needle, sol::optional<int64_t> cursor,
+            sol::optional<int> budget_bytes) -> sol::table
+        {
+            sol::state_view lua(ts);
+            sol::table out = lua.create_table();
+            sol::table refs = lua.create_table();
+            out["refs"] = refs;
+            out["done"] = true;
+#if defined(__aarch64__)
+            if (needle.empty() || needle.size() > 512) return out;
+            static std::unordered_map<std::string, uintptr_t> string_cache;
+            uintptr_t target = 0;
+            auto cached = string_cache.find(needle);
+            if (cached != string_cache.end()) target = cached->second;
+            else {
+                target = reinterpret_cast<uintptr_t>(pattern::find_string(needle.c_str()));
+                if (target) string_cache.emplace(needle, target);
+            }
+            if (!target) return out;
+            out["string_addr"] = static_cast<int64_t>(target);
+            uintptr_t begin = pattern::text_start();
+            uintptr_t text_end = pattern::text_end();
+            if (!begin || text_end <= begin) return out;
+            uintptr_t start = cursor.value_or(0) > 0 ?
+                static_cast<uintptr_t>(cursor.value()) : begin;
+            if (start < begin) start = begin;
+            if (start >= text_end) { out["next"] = static_cast<int64_t>(text_end); return out; }
+            start = (start + 3) & ~uintptr_t(3);
+            int budget = std::clamp(budget_bytes.value_or(512 * 1024), 4096, 4 * 1024 * 1024);
+            uintptr_t stop = std::min(text_end, start + static_cast<uintptr_t>(budget));
+            int count = 0;
+            safe_call::execute([&]() {
+                for (uintptr_t pc = start; pc < stop && pc + 20 <= text_end; pc += 4)
+                {
+                    uint32_t adrp = *reinterpret_cast<const uint32_t *>(pc);
+                    if ((adrp & 0x9F000000u) != 0x90000000u) continue;
+                    int64_t imm = ((adrp >> 29) & 3u) | (static_cast<int64_t>((adrp >> 5) & 0x7FFFFu) << 2);
+                    if (imm & (1LL << 20)) imm -= (1LL << 21);
+                    int64_t page_value = static_cast<int64_t>(pc & ~uintptr_t(0xFFF)) + imm * 4096;
+                    if (page_value < 0) continue;
+                    uintptr_t page = static_cast<uintptr_t>(page_value);
+                    if (page != (target & ~uintptr_t(0xFFF))) continue;
+                    unsigned reg = adrp & 31u;
+                    for (unsigned d = 4; d <= 16; d += 4)
+                    {
+                        uint32_t add = *reinterpret_cast<const uint32_t *>(pc + d);
+                        if ((add & 0xFFC00000u) != 0x91000000u ||
+                            ((add >> 5) & 31u) != reg ||
+                            ((add >> 10) & 0xFFFu) != (target & 0xFFFu)) continue;
+                        Dl_info info{};
+                        uintptr_t base = dladdr(reinterpret_cast<void *>(pc), &info) && info.dli_fbase ?
+                            reinterpret_cast<uintptr_t>(info.dli_fbase) : 0;
+                        sol::table row = lua.create_table();
+                        row["abs"] = static_cast<int64_t>(pc);
+                        row["off"] = base ? static_cast<int64_t>(pc - base) : 0;
+                        row["kind"] = "adrp_add";
+                        refs[++count] = row;
+                        break;
+                    }
+                }
+            }, "NativeStringXrefs");
+            out["next"] = static_cast<int64_t>(stop);
+            out["done"] = stop >= text_end;
+#endif
+            return out;
         });
 
         // AOBMake(addr, len?) → "48 8B .." raw byte signature (uppercase, space-sep)

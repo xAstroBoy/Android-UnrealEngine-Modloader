@@ -37,19 +37,22 @@ Log(TAG .. ": loading v3 — WPC + Zen + System-11, AOB-resolved")
 _G._SCTL_GEN = (_G._SCTL_GEN or 0) + 1
 local MY_GEN = _G._SCTL_GEN
 
--- ── Signatures (unique, verified) + current-build RVA fallback ──────────────
+-- ── Current-build signatures, each unique in the extracted ELF ───────────────
+-- The old function locations were matched to this build by shared instruction
+-- islands, then checked against their ARM64 control flow and data accesses.
+-- Core validates the signature before a native capture/call is armed.
 local SIG = {
-  add_core    = { "11 04 FA F0 31 C2 3E 91 20 02 1F D6 FD A3 00 91 FB 1F 00 F9 FA 67 04 A9 F8 5F 05 A9 F6 57 06 A9", 0x497F7C4 },
-  add_wrap    = { "FF 03 01 D1 FD 7B 02 A9 FD 83 00 91 F3 1B 00 F9 53 D0 3B D5 68 16 40 F9 A8 83 1F F8 E8 23 00 91 00 D4", 0x4941980 },
-  rom_read    = { "31 02 FA B0 31 32 0C 91 20 02 1F D6 F6 57 02 A9 F4 4F 03 A9 5F 04 00 71 6B 04 00 54 F3 03 02 2A", 0x49BE5D0 },
-  rom_refresh = { "31 FF F9 90 31 D2 06 91 20 02 1F D6 F4 4F 02 A9 01 E8 40 BD 14 04 40 F9 20 38 20 1E 08 20 20 1E", 0x4A1F604 },
+  add_core    = { "FF 83 02 D1 E8 1B 00 FD FD 7B 04 A9 FC 6F 05 A9 FA 67 06 A9 F8 5F 07 A9 F6 57 08 A9 F4 4F 09 A9 FD 03 01 91 5B D0 3B D5 08 10 2E 1E FC 03 03 2A", 0x59F3FE0 },
+  add_wrap    = { "FF 03 01 D1 FD 7B 02 A9 F3 1B 00 F9 FD 83 00 91 53 D0 3B D5 68 16 40 F9 A8 83 1F F8 E8 23 00 91 00 D4 42 F9 77 F4 00 94", 0x59B6DE0 },
+  rom_read    = { "FD 7B BC A9 F8 5F 01 A9 F6 57 02 A9 F4 4F 03 A9 FD 03 00 91 5F 04 00 71 6B 04 00 54 F3 03 02 2A", 0x5A39708 },
+  rom_refresh = { "FD 7B BD A9 F6 57 01 A9 F4 4F 02 A9 FD 03 00 91 01 E0 40 BD 08 6C 40 F9", 0x5AA3FC4 },
   -- WPC: sub_4A05C08(machine,player) = *(m+8p+27720)+*(m+8p+27656); its X0 = machine obj
   -- (= WPCScoreboard+248). Hooked only to capture that object per table.
-  wpc_read    = { "B1 A6 F6 D0 31 82 09 91 20 02 1F D6 00 01 09 8B C0 03 5F D6 FD 7B BA A9", 0x4A05C08 },
+  wpc_read    = { "08 CC 21 8B 09 05 76 F9 08 25 76 F9 00 01 09 8B C0 03 5F D6 FD 7B BA A9", 0x5A82FE8 },
   -- WPC: WPCScoreboard::addScore(this, &s64 points) — the game's OWN Williams score-add.
   -- Delegates into the emulated ROM machine, so the authentic ROM score moves and BOTH
   -- the table dot-matrix AND the central HUD update together. this = capturedV6 - 248.
-  wpc_addscore= { "71 A5 F6 D0 31 E2 0E 91 20 02 1F D6 E3 03 1F 2A 00 95 48 F9 08 00 40 F9 04 01 40 F9", 0x4A2DA90 },
+  wpc_addscore= { "08 04 40 F9 21 00 40 F9 E2 03 1F AA E3 03 1F 2A 00 95 48 F9 08 00 40 F9", 0x5AA9D94 },
 }
 local RVA_XORKEY = 0x74476A0     -- data global (kept as RVA; not code-scannable)
 
@@ -88,12 +91,13 @@ local function heap(p) return p and p > HEAP_LO and p < 0x8000000000 end
 local function resolve(name)
   local s = SIG[name]
   if _G.PFXCore and _G.PFXCore.resolve then return _G.PFXCore.resolve(name, s[1], s[2]) end
-  return base() + s[2]
+  return 0 -- Core owns signature validation; an unchecked native call can crash UE.
 end
 
 -- ── State ────────────────────────────────────────────────────────────────────
 _G._SCTL = _G._SCTL or { sb = 0, rm = 0, mm = 0, buf = 0, hits = 0, romhits = 0, wpc = 0 }
 local ST = _G._SCTL
+ST.sb, ST.rm, ST.mm, ST.wpc = 0, 0, 0, 0
 
 -- ── Capture hooks: sb (Zen), rm/mm (System-11), wpc (WPC machine) ────────────
 -- CRITICAL: these hook HOT functions. rom_read / rom_refresh fire THOUSANDS of
@@ -106,7 +110,12 @@ local ST = _G._SCTL
 -- slots (no Lua on the emulation thread, no syscall, never derefs the ptr), then read
 -- them back safely ON THE GAME THREAD with MemReadU64 via refresh_captures().
 local function alloc_slots()
-  if ST.cap and ST.cap ~= 0 then return true end
+  if ST.cap and ST.cap ~= 0 then
+    if ST.slot then
+      for _, address in pairs(ST.slot) do pcall(function() MemWriteU64(address, 0) end) end
+    end
+    return true
+  end
   local p; pcall(function() p = CallNativeBySymbol("malloc", "pp", 64) end)
   if not p then return false end
   ST.cap  = (type(p) == "number") and p or PtrToInt(p)
@@ -131,9 +140,10 @@ local function install()
   -- Gate on MY_GEN, not a bare bool: ST persists in _G across a hot-reload, so a
   -- plain `if ST.hooked` skips re-registration after a reload, leaving the OLD
   -- capture closures (old heap range / freed slots) live. Re-arm once per (re)load.
-  if ST.hooked == MY_GEN then return end
+  if ST.hooked == MY_GEN or ST.installing == MY_GEN then return end
   if not alloc_slots() then Log(TAG .. ": capture-slot alloc FAILED — score control disabled"); return end
   local function cap(rva_addr, name, slot)
+    if not rva_addr or rva_addr == 0 then return false end
     local ok = false
     pcall(function()
       -- capture x0 (the object ptr) into `slot` when it's a heap ptr [HEAP_LO,0x80..)
@@ -141,12 +151,26 @@ local function install()
     end)
     return ok ~= false
   end
-  cap(resolve("add_core"),    "sctl_sb",  ST.slot.sb)
-  cap(resolve("rom_refresh"), "sctl_rm",  ST.slot.rm)
-  cap(resolve("rom_read"),    "sctl_mm",  ST.slot.mm)
-  cap(resolve("wpc_read"),    "sctl_wpc", ST.slot.wpc)
-  ST.hooked = MY_GEN
-  Log(TAG .. ": capture hooks armed (PURE-C++, no Lua on ROM thread) — Zen sb + S11 rm/mm + WPC")
+  -- Each signature search can walk all of libUnreal. Run one capture per
+  -- game tick so four unresolved signatures cannot consume ~900 ms at once.
+  ST.installing = MY_GEN
+  local captures = {
+    {"add_core",    "sctl_sb",  ST.slot.sb},
+    {"rom_refresh", "sctl_rm",  ST.slot.rm},
+    {"rom_read",    "sctl_mm",  ST.slot.mm},
+    {"wpc_read",    "sctl_wpc", ST.slot.wpc},
+  }
+  for i, item in ipairs(captures) do
+    ExecuteWithDelay((i - 1) * 500, function()
+      if _G._SCTL_GEN ~= MY_GEN then return end
+      cap(resolve(item[1]), item[2], item[3])
+      if i == #captures then
+        ST.hooked = MY_GEN
+        ST.installing = nil
+        Log(TAG .. ": capture hooks armed (PURE-C++, no Lua on ROM thread) — Zen sb + S11 rm/mm + WPC")
+      end
+    end)
+  end
 end
 
 -- ── shared BCD helpers (packed, MSB first; nibble 0xF = blank -> 0) ──────────
@@ -200,12 +224,14 @@ end
 local function wpc_add(amount)
   local sb = wpc_sb()
   if sb == 0 then return false, "no WPC scoreboard yet — score once" end
+  local addscore = resolve("wpc_addscore")
+  if not addscore or addscore == 0 then return false, "WPC score function unresolved for this build" end
   if not ensure_buf() then return false, "buf alloc failed" end
   unharden()
   local before = wpc_total() or 0
   MemWriteU64(ST.bufr, amount)                          -- s64 points at buf+0
   local ok = pcall(function()
-    CallNative(IntToPtr(resolve("wpc_addscore")), "vpp", IntToPtr(sb), IntToPtr(ST.buf))
+    CallNative(IntToPtr(addscore), "vpp", IntToPtr(sb), IntToPtr(ST.buf))
   end)
   local after = wpc_total() or before
   return ok, string.format("WPC %s%d | %d -> %d", amount >= 0 and "+" or "", amount, before, after)
@@ -215,10 +241,21 @@ end
 local function zen_total()
   if not heap(ST.sb) then return nil end
   local key = MemReadU64(base() + RVA_XORKEY)
-  return (MemReadU64(ST.sb + SB_TOTAL) ~ key)
+  local value = (MemReadU64(ST.sb + SB_TOTAL) ~ key)
+  -- A captured object is not proof that its layout is a Zen scoreboard. This
+  -- build can produce a negative decoded value from the old offsets.
+  if value < 0 or value > 999999999999999 then return nil end
+  return value
 end
 local function zen_add(amount)
   if not heap(ST.sb) then return false, "no ScoreBoard yet — score once" end
+  if zen_total() == nil then return false, "Zen score layout unverified for this build" end
+  -- The previously identified add_wrap/add_core pair does not implement the
+  -- score path in the current libUnreal.so. Never invoke it as a score setter.
+  return false, "Zen native score function requires re-identification"
+  --[[
+  local addwrap = resolve("add_wrap")
+  if not addwrap or addwrap == 0 then return false, "Zen score function unresolved for this build" end
   if not ensure_buf() then return false, "buf alloc failed" end
   unharden()
   local arg = amount
@@ -227,10 +264,11 @@ local function zen_add(amount)
   local before = zen_total() or 0
   MemWriteU64(ST.bufr + A1_SB, ST.sb)                       -- fake a1
   local ok = pcall(function()
-    CallNative(IntToPtr(resolve("add_wrap")), "vpiii", IntToPtr(ST.buf), arg, 0, 0)
+    CallNative(IntToPtr(addwrap), "vpiii", IntToPtr(ST.buf), arg, 0, 0)
   end)
   local after = zen_total() or before
   return ok, string.format("ZEN %s%d | %d -> %d", amount >= 0 and "+" or "", amount, before, after)
+  ]]
 end
 
 -- ── WILLIAMS SYSTEM-11 ROM engine (BCD in memBANK guest RAM) ─────────────────
@@ -338,7 +376,7 @@ _G.PFX_ScoreControl = {
   set        = set,
   total      = total,
   mode       = mode,
-  ready      = function() return is_wpc() or is_rom() or heap(ST.sb) end,
+  ready      = function() return is_wpc() or is_rom() or zen_total() ~= nil end,
   is_rom     = function() return is_wpc() or is_rom() end,
 }
 

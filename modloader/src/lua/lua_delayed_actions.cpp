@@ -3,6 +3,7 @@
 // Runs on game thread via ProcessEvent tick
 
 #include "modloader/lua_delayed_actions.h"
+#include "modloader/lua_engine.h"
 #include "modloader/logger.h"
 
 #include <vector>
@@ -11,10 +12,25 @@
 #include <atomic>
 #include <algorithm>
 #include <thread>
+#include <cmath>
 #include <unordered_map>
+#include <cstdio>
+#include <cstring>
 
 namespace lua_delayed
 {
+    thread_local char active_owner[64] = {};
+    thread_local uint64_t active_handle = 0;
+    static std::atomic<uint64_t> s_active_owner_hash{0};
+    static std::atomic<uint64_t> s_active_action_handle{0};
+    uint64_t active_owner_hash() { return s_active_owner_hash.load(std::memory_order_acquire); }
+    uint64_t active_action_handle() { return s_active_action_handle.load(std::memory_order_acquire); }
+    static uint64_t hash_owner(const std::string &owner)
+    {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : owner) { h ^= c; h *= 1099511628211ULL; }
+        return h;
+    }
 
     // ═══════════════════════════════════════════════════════════════════════
     // Internal delayed action entry
@@ -54,6 +70,57 @@ namespace lua_delayed
     struct PerfBucket { uint64_t calls = 0; double total_ms = 0; double max_ms = 0; };
     static std::unordered_map<std::string, PerfBucket> s_perf;
     static std::chrono::steady_clock::time_point s_perf_last_report;
+    static std::chrono::steady_clock::time_point s_last_scan;
+
+    static void report_process_memory(size_t timers)
+    {
+        // /proc/self/status is a small, kernel-provided snapshot. Sampling it
+        // with the existing 15 s perf report distinguishes RSS growth from a
+        // timer leak without walking smaps on the game thread.
+        FILE *file = fopen("/proc/self/status", "r");
+        if (!file) return;
+        unsigned long rss_kb = 0, hwm_kb = 0, swap_kb = 0;
+        char line[256];
+        while (fgets(line, sizeof(line), file))
+        {
+            if (strncmp(line, "VmRSS:", 6) == 0)
+                sscanf(line + 6, "%lu", &rss_kb);
+            else if (strncmp(line, "VmHWM:", 6) == 0)
+                sscanf(line + 6, "%lu", &hwm_kb);
+            else if (strncmp(line, "VmSwap:", 7) == 0)
+                sscanf(line + 7, "%lu", &swap_kb);
+        }
+        fclose(file);
+        logger::log_info("MEM", "rss=%lu KiB hwm=%lu KiB swap=%lu KiB lua=%zu KiB delayed_actions=%zu",
+                         rss_kb, hwm_kb, swap_kb, lua_engine::memory_bytes() / 1024, timers);
+    }
+
+    struct TickCleanup
+    {
+        ~TickCleanup() noexcept
+        {
+            s_ticking = false;
+            try
+            {
+                if (!s_pending.empty())
+                {
+                    s_actions.insert(s_actions.end(),
+                                     std::make_move_iterator(s_pending.begin()),
+                                     std::make_move_iterator(s_pending.end()));
+                    s_pending.clear();
+                }
+                s_actions.erase(
+                    std::remove_if(s_actions.begin(), s_actions.end(),
+                                   [](const DelayedAction &a) { return a.cancelled; }),
+                    s_actions.end());
+            }
+            catch (...)
+            {
+                // Never throw while unwinding through Unreal's ProcessEvent.
+                logger::log_error("DELAY", "Timer cleanup failed; retrying on next tick");
+            }
+        }
+    };
 
     // ═══════════════════════════════════════════════════════════════════════
 
@@ -63,6 +130,7 @@ namespace lua_delayed
         s_actions.clear();
         s_perf.clear();
         s_perf_last_report = std::chrono::steady_clock::now();
+        s_last_scan = {};
         s_initialized = true;
         logger::log_info("DELAY", "Delayed action system initialized");
     }
@@ -78,12 +146,20 @@ namespace lua_delayed
         if (s_ticking)
             return;
 
-        std::lock_guard<std::recursive_mutex> lock(s_mutex);
-
+        // ProcessEvent may fire thousands of times in one rendered frame.
+        // Timer deadlines need millisecond precision, not a full vector walk
+        // for every Blueprint call. Keep a 4 ms upper bound on dispatch jitter
+        // while limiting scheduler work to at most 250 scans/second.
         auto now = std::chrono::steady_clock::now();
+        if (now - s_last_scan < std::chrono::milliseconds(4))
+            return;
+        s_last_scan = now;
+
+        std::lock_guard<std::recursive_mutex> lock(s_mutex);
 
         // Mark that we're iterating — add_action() will use s_pending instead
         s_ticking = true;
+        TickCleanup cleanup;
 
         // Process all pending actions using INDEX-BASED iteration.
         // We must NOT use range-for or iterators because callbacks can call
@@ -134,12 +210,21 @@ namespace lua_delayed
                 }
 
                 auto callback_start = std::chrono::steady_clock::now();
+                std::snprintf(active_owner, sizeof(active_owner), "%s", action.owner.c_str());
+                active_handle = action.handle;
+                s_active_owner_hash.store(hash_owner(action.owner), std::memory_order_release);
+                s_active_action_handle.store(action.handle, std::memory_order_release);
                 try
                 {
                     // A regular sol::function call invokes Lua without a protected
                     // boundary. An error in any delayed mod callback then reaches
                     // sol's panic handler and aborts the entire game thread.
-                    sol::protected_function callback(action.callback);
+                    // Do not resolve sol2's process-global default handler
+                    // while running a mod callback. A failed Lua global lookup
+                    // here used to throw from a noexcept constructor and
+                    // terminate the entire GameThread (tombstone_14).
+                    sol::reference no_handler(action.callback.lua_state(), sol::lua_nil);
+                    sol::protected_function callback(action.callback, std::move(no_handler));
                     auto result = callback();
                     if (!result.valid())
                     {
@@ -159,6 +244,16 @@ namespace lua_delayed
                                       (unsigned long)action.handle, action.owner.c_str(), err.what());
                     action.cancelled = true;
                 }
+                catch (...)
+                {
+                    logger::log_error("DELAY", "Delayed action %lu owner=%s threw an unknown exception",
+                                      (unsigned long)action.handle, action.owner.c_str());
+                    action.cancelled = true;
+                }
+                active_owner[0] = '\0';
+                active_handle = 0;
+                s_active_action_handle.store(0, std::memory_order_release);
+                s_active_owner_hash.store(0, std::memory_order_release);
                 double callback_ms = std::chrono::duration<double, std::milli>(
                     std::chrono::steady_clock::now() - callback_start).count();
                 auto &bucket = s_perf[action.owner.empty() ? "<unowned>" : action.owner];
@@ -175,25 +270,10 @@ namespace lua_delayed
                                  owner.c_str(), (unsigned long long)bucket.calls,
                                  bucket.total_ms, bucket.max_ms);
             s_perf.clear();
+            report_process_memory(s_actions.size() + s_pending.size());
             s_perf_last_report = std::chrono::steady_clock::now();
         }
 
-        // Done iterating — merge any actions added during callbacks
-        s_ticking = false;
-        if (!s_pending.empty())
-        {
-            s_actions.insert(s_actions.end(),
-                             std::make_move_iterator(s_pending.begin()),
-                             std::make_move_iterator(s_pending.end()));
-            s_pending.clear();
-        }
-
-        // Remove cancelled actions
-        s_actions.erase(
-            std::remove_if(s_actions.begin(), s_actions.end(),
-                           [](const DelayedAction &a)
-                           { return a.cancelled; }),
-            s_actions.end());
     }
 
     void cancel(uint64_t handle)
@@ -248,6 +328,27 @@ namespace lua_delayed
         return false;
     }
 
+    bool set_interval(uint64_t handle, double delay_ms)
+    {
+        if (!std::isfinite(delay_ms) || delay_ms < 1.0 || delay_ms > 600000.0)
+            return false;
+        std::lock_guard<std::recursive_mutex> lock(s_mutex);
+        for (auto *list : {&s_actions, &s_pending})
+        {
+            for (auto &action : *list)
+            {
+                if (action.handle != handle || action.cancelled ||
+                    !action.is_loop || action.is_frame_based)
+                    continue;
+                action.delay_ms = delay_ms;
+                action.accumulated_ms = 0.0;
+                action.last_tick = std::chrono::steady_clock::now();
+                return true;
+            }
+        }
+        return false;
+    }
+
     // ═══════════════════════════════════════════════════════════════════════
     // Internal: add an action
     // ═══════════════════════════════════════════════════════════════════════
@@ -262,6 +363,12 @@ namespace lua_delayed
             if (mn && !mn->empty())
                 return *mn;
         }
+        // Calls made from inside a delayed mod callback often reach these
+        // globally registered C functions without a sol::this_environment.
+        // Inherit the executing action's owner so a hot reload cancels every
+        // descendant callback before unloading its Lua closure.
+        if (active_owner[0] != '\0')
+            return std::string(active_owner);
         return std::string();
     }
 
@@ -284,6 +391,9 @@ namespace lua_delayed
         action.accumulated_ms = 0.0;
         action.accumulated_frames = 0;
         action.last_tick = std::chrono::steady_clock::now();
+        if (action.owner == "PFX_FingerMode")
+            logger::log_info("DELAY", "FingerMode timer handle=%lu interval=%.0f loop=%d",
+                             (unsigned long)action.handle, action.delay_ms, action.is_loop ? 1 : 0);
 
         // If tick_game_thread() is currently iterating s_actions, push to
         // s_pending instead to avoid invalidating the iteration.
@@ -362,6 +472,9 @@ namespace lua_delayed
         // ── IsDelayedActionValid(handle) → bool
         lua.set_function("IsDelayedActionValid", [](uint64_t handle) -> bool
                          { return is_valid(handle); });
+
+        lua.set_function("SetDelayedActionInterval", [](uint64_t handle, double delay_ms) -> bool
+                         { return set_interval(handle, delay_ms); });
 
         logger::log_info("LUA", "Delayed action API registered (12 functions)");
     }

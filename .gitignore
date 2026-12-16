@@ -167,3 +167,5 @@ logs/tombstones/
 symbol_dump.txt
 gnames_dump.txt
 gobjects_dump.txt
+
+analysis/

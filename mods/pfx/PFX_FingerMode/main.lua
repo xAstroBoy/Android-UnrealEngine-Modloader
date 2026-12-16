@@ -34,7 +34,7 @@ _G._FM_GEN = (_G._FM_GEN or 0) + 1
 local MY_GEN = _G._FM_GEN
 
 -- ── Native offsets ──────────────────────────────────────────────────────────
-local OFF_GETBALL  = 0x48A3798   -- game update (APK bump): was 0x48A4710
+local OFF_GETBALL  = 0x59199E8   -- current native GetBall(S, idx)
 local OFF_VTABLE_S = 0x6cba7c8   -- was 0x6cb6788
 local ARR_OFF    = 0x5E0         -- board struct grew +0x20; was 0x5C0
 local HOLDER_BS  = 0xA8
@@ -43,7 +43,7 @@ local HOLDER_ACT = 0x90   -- holder+0x90: in-play flag (1 = active/simulating, 0
 -- Enhanced Input: UEnhancedPlayerInput::ActionInstanceData TMap @ +1432; each live
 -- entry stores the UInputAction* key, and the action's current value is a double at
 -- key+56. Grip = IA_GrabRight / IA_GrabLeft.
-local OFF_ACTION_MAP = 1432
+local OFF_ACTION_MAP = 1504
 local OFF_ACTION_VAL = 56
 local GRIP_ON = 0.5       -- grip value threshold to count as "held"
 
@@ -61,8 +61,16 @@ local invM = {
 local CLAMP = { x = {-0.28, 0.28}, y = {-0.06, 0.15}, z = {-0.72, 0.68} }
 
 -- ── Tuning ──────────────────────────────────────────────────────────────────
-local STEER_GAIN = 22.0   -- how hard balls chase the hand (1/s)
-local STEER_VMAX = 4.0    -- max speed (m/s) — cap prevents tunnelling
+local STEER_GAIN = 22.0   -- original physics steering response
+local STEER_VMAX = 4.0    -- original cap; preserves contact with table geometry
+local HAND_LEAD = 0.65    -- feed forward smooth controller motion without moving the ball through walls
+-- The controller origin is already the game's R_Hand_GrabLocation. The old
+-- extra forward offset put the ball visibly above the fingertips. Compensate
+-- the measured skin/physics offset in the hand's own frame, so the correction
+-- rotates with the wrist and the native ball keeps its collision response.
+local GRIP_FORWARD = 0.0
+local GRIP_UP = -0.025
+local prev_targets = {}
 local SPREAD     = 0.03   -- m: fan multiball out so they don't stack on one point
 -- IN-PLAY detection: holder+0x90==1 is too loose (staged/locked balls read 1 too, all
 -- flags identical). The ONLY reliable signal is motion: an in-play ball MOVES; staged/
@@ -185,7 +193,7 @@ local function stash_mask(s)
   if M == 0 or not s or s == 0 then return nil end
   if MemReadU64(M + 8) ~= s then return nil end
   local count = MemReadU64(s + OFF_BALLCOUNT) & 0xFFFFFFFF
-  if count == 0 or count > 8 then return nil end
+  if count == 0 or count > 16 then return nil end
   local mask = MemReadU64(M + OFF_M_STASH) & 0xFFFFFFFF
   if (mask >> count) ~= 0 then return nil end   -- bits past the ball count ⇒ garbage
   return mask
@@ -207,7 +215,8 @@ local function get_S()
 end
 
 -- ── Grip via Enhanced Input ──────────────────────────────────────────────────
-local EPI = { addr = 0, gr = 0, gl = 0, pr = -1, pl = -1 }
+local EPI = { addr = 0, gr = 0, gl = 0, pr = -1, pl = -1,
+              scan = { pr = 0, pl = 0 }, retry = { pr = 0, pl = 0 }, map = 0 }
 
 local function rd_double(a)
   return (string.unpack("<d", string.pack("<i8", MemReadU64(a))))
@@ -218,6 +227,7 @@ local function epi_init()
   if not live(ep) then EPI.addr = 0; return false end
   EPI.addr = PtrToInt(ep:GetAddress())
   EPI.gr, EPI.gl, EPI.pr, EPI.pl = 0, 0, 0, 0
+  EPI.scan = { pr = 0, pl = 0 }; EPI.retry = { pr = 0, pl = 0 }; EPI.map = 0
   -- pure analog grip squeeze (no grab-state latching); fall back to Grab action.
   for _, x in ipairs(FindAllOf("InputAction") or {}) do
     local n = x:GetFullName() or ""
@@ -239,19 +249,33 @@ local function action_val(ia, cachefield)
   if EPI.addr == 0 or ia == 0 then return 0 end
   local buf = MemReadU64(EPI.addr + OFF_ACTION_MAP)
   if not heap(buf) then return 0 end
+  if EPI.map ~= buf then
+    EPI.map = buf
+    EPI.pr, EPI.pl = 0, 0
+    EPI.scan.pr, EPI.scan.pl = 0, 0
+    EPI.retry.pr, EPI.retry.pl = 0, 0
+  end
   local pos = EPI[cachefield]
-  if pos == -1 then return 0 end
-  if pos and pos >= 0 and MemReadU64(pos) == ia then
+  if pos and pos > 0 and MemReadU64(pos) == ia then
     return rd_double(pos + OFF_ACTION_VAL)
   end
-  for i = 0, 1400 do
+  if os.time() < EPI.retry[cachefield] then return 0 end
+  local first = EPI.scan[cachefield]
+  local last = math.min(first + 63, 1400)
+  for i = first, last do
     local a = buf + i*8
     if MemReadU64(a) == ia then
       EPI[cachefield] = a
+      EPI.scan[cachefield] = 0
       return rd_double(a + OFF_ACTION_VAL)
     end
   end
-  EPI[cachefield] = -1
+  EPI[cachefield] = 0
+  EPI.scan[cachefield] = last + 1
+  if last == 1400 then
+    EPI.scan[cachefield] = 0
+    EPI.retry[cachefield] = os.time() + 2
+  end
   return 0
 end
 
@@ -263,9 +287,9 @@ end
 -- buf = tagged malloc ptr (passed to GS6 so the MTE/pointer tag matches);
 -- rbuf = tag-stripped copy for /proc/self/mem preads (pread uses the value as a
 -- literal file offset, so the TBI top-byte tag must be cleared or it reads garbage).
-local OVR = { base = 0, buf = 0, rbuf = 0, ok = false, mask = 0x03, r = 0.0, l = 0.0 }
+local OVR = { base = 0, fn = 0, init_fn = 0, buf = 0, rbuf = 0, ok = false, mask = 0x30, r = 0.0, l = 0.0, rc = -1, retry_at = 0, retry_delay = 1 }
 local PTR_MASK = 0x00FFFFFFFFFFFFFF
-local OVR_GS6  = 0x176C40  -- ovrp_GetControllerState6 offset in libOVRPlugin.so
+local OVR_GS6  = 0x24ADC0  -- exported ovrp_GetControllerState6 in this APK's libOVRPlugin.so
 local OVR_HT_R = 28        -- HandTrigger[1] (right)   \ stable across struct
 local OVR_HT_L = 24        -- HandTrigger[0] (left)    / versions v2..v6
 
@@ -286,7 +310,16 @@ end
 
 local function ovr_setup()
   if OVR.ok then return true end
-  if ovr_base() == 0 then return false end
+  if OVR.fn == 0 and ResolveLibrarySymbol then
+    local p = ResolveLibrarySymbol("libOVRPlugin.so", "ovrp_GetControllerState6")
+    if p then OVR.fn = PtrToInt(p) end
+    local initialized = ResolveLibrarySymbol("libOVRPlugin.so", "ovrp_GetInitialized")
+    if initialized then OVR.init_fn = PtrToInt(initialized) end
+  end
+  if OVR.fn == 0 then
+    if ovr_base() == 0 then return false end
+    OVR.fn = OVR.base + OVR_GS6
+  end
   if OVR.buf == 0 then
     local p; pcall(function() p = CallNativeBySymbol("malloc", "pp", 512) end)
     if p then OVR.buf = (type(p) == "number") and p or PtrToInt(p) end
@@ -300,12 +333,42 @@ end
 
 -- poll the controller state on THIS (game) thread; safe, no hook
 local function ovr_poll()
+  if os.time() < OVR.retry_at then return false end
+  -- Read the actual controller state. The old 0x176C40 offset belonged to a
+  -- different OVRPlugin build and faulted; this address was checked against
+  -- the ELF export table of the installed PFXVR library.
   if not ovr_setup() then return false end
+  -- GetInitialized only reads OVRPlugin's global runtime pointer. GS6 calls a
+  -- virtual method through it, so never call GS6 during runtime teardown.
+  if OVR.init_fn ~= 0 then
+    local init_ok, initialized = pcall(function()
+      return CallNative(IntToPtr(OVR.init_fn), "b")
+    end)
+    if not init_ok or initialized ~= true then
+      OVR.r, OVR.l = 0, 0
+      return false
+    end
+  end
+  -- The runtime may leave one controller's fields untouched. Clear both grip
+  -- floats before the native call so a stale malloc value cannot turn into a
+  -- bogus grip reading or suppress the Enhanced Input fallback.
+  MemWriteU64(OVR.rbuf + OVR_HT_R, 0)
+  MemWriteU64(OVR.rbuf + OVR_HT_L, 0)
   -- GS6 gets the TAGGED pointer (write); reads use the tag-stripped rbuf.
-  local ok = pcall(function()
-    CallNative(IntToPtr(OVR.base + OVR_GS6), "iup", OVR.mask, IntToPtr(OVR.buf))
+  local ok, rc = pcall(function()
+    return CallNative(IntToPtr(OVR.fn), "iup", OVR.mask, IntToPtr(OVR.buf))
   end)
-  if not ok then return false end
+  if not ok or rc == nil then
+    -- CallNative returns nil after its signal guard catches a native fault.
+    -- Retrying at 20 Hz while OVRPlugin is unavailable floods the game thread.
+    OVR.r, OVR.l, OVR.rc = 0, 0, -1
+    OVR.retry_at = os.time() + OVR.retry_delay
+    OVR.retry_delay = math.min(OVR.retry_delay * 2, 120)
+    return false
+  end
+  if rc ~= 0 then OVR.r, OVR.l, OVR.rc = 0, 0, rc; return false end
+  OVR.retry_delay = 1
+  OVR.rc = rc or -1
   OVR.r = MemReadFloat(OVR.rbuf + OVR_HT_R)
   OVR.l = MemReadFloat(OVR.rbuf + OVR_HT_L)
   return type(OVR.r) == "number" and type(OVR.l) == "number"
@@ -315,11 +378,11 @@ end
 
 -- returns "right" / "left" / nil depending on which grip is held.
 -- Primary: raw OVRPlugin HandTrigger. Fallback: Enhanced Input action value.
-local _grip_retry = 0
 local _epi_next_retry = 0
 local function grip_state()
-  -- raw hardware grip (preferred)
-  if ovr_poll() then
+  -- Raw hardware state is sampled by a separate low-rate loop. Never make a
+  -- blocking OVRPlugin call from the 90 Hz ball-control callback.
+  if OVR.ok then
     local r, l = OVR.r or 0, OVR.l or 0
     if finite(r) and r > GRIP_ON then return "right" end
     if finite(l) and l > GRIP_ON then return "left" end
@@ -328,20 +391,12 @@ local function grip_state()
   -- runtime versions. Still check the game's Enhanced Input grip values.
   -- fallback: Enhanced Input (self-healing address resolution)
   if EPI.addr == 0 or EPI.gr == 0 then
-    local now = os.clock()
+    local now = os.time()
     if now < _epi_next_retry then return nil end
     _epi_next_retry = now + 2
     epi_init()
   end
   if EPI.addr == 0 or EPI.gr == 0 then return nil end
-  if EPI.pr == -1 or (EPI.gl ~= 0 and EPI.pl == -1) then
-    _grip_retry = _grip_retry + 1
-    if _grip_retry >= 30 then
-      _grip_retry = 0
-      if EPI.pr == -1 then EPI.pr = 0 end
-      if EPI.pl == -1 then EPI.pl = 0 end
-    end
-  end
   local vr = action_val(EPI.gr, "pr")
   local vl = (EPI.gl ~= 0) and action_val(EPI.gl, "pl") or 0
   if not (finite(vr) and finite(vl)) then EPI.addr = 0; return nil end
@@ -381,12 +436,25 @@ local function get_cabinet()
 end
 
 -- project a world location into the cabinet's local frame (handles walk+rotate)
+local cab_basis, cab_basis_at = nil, 0
 local function localize(cab, w)
-  local fwd, rgt, up, loc
-  pcall(function()
-    fwd = cab:Call("GetActorForwardVector"); rgt = cab:Call("GetActorRightVector")
-    up  = cab:Call("GetActorUpVector");      loc = cab:Call("K2_GetActorLocation")
-  end)
+  local now = os.clock()
+  if not cab_basis or cab_basis.cab ~= cab or now - cab_basis_at > 0.25 then
+    local fwd, rgt, up, loc
+    pcall(function()
+      local function xyz(v) return v and {X=v.X, Y=v.Y, Z=v.Z} or nil end
+      fwd = xyz(cab:Call("GetActorForwardVector"))
+      rgt = xyz(cab:Call("GetActorRightVector"))
+      up  = xyz(cab:Call("GetActorUpVector"))
+      loc = xyz(cab:Call("K2_GetActorLocation"))
+    end)
+    if fwd and rgt and up and loc then
+      cab_basis = {cab=cab, fwd=fwd, rgt=rgt, up=up, loc=loc}
+      cab_basis_at = now
+    end
+  end
+  if not cab_basis or cab_basis.cab ~= cab then return nil end
+  local fwd, rgt, up, loc = cab_basis.fwd, cab_basis.rgt, cab_basis.up, cab_basis.loc
   if not (fwd and rgt and up and loc) then return nil end
   local rx, ry, rz = w.X - loc.X, w.Y - loc.Y, w.Z - loc.Z
   return rx*fwd.X + ry*fwd.Y + rz*fwd.Z,
@@ -400,7 +468,9 @@ local function ball_pos(bs) return MemReadFloat(bs), MemReadFloat(bs+4), MemRead
 local function each_ball(s, fn)
   local arr = MemReadU64(s + ARR_OFF)
   if not heap(arr) then return end
-  for i = 0, 7 do
+  local count = MemReadU64(s + OFF_BALLCOUNT) & 0xFFFFFFFF
+  if count > 16 then count = 16 end
+  for i = 0, count - 1 do
     local h = MemReadU64(arr + i*8)
     if heap(h) then
       local bs = MemReadU64(h + HOLDER_BS)
@@ -417,9 +487,14 @@ local function ball_speed(bs)
   return math.sqrt(vx*vx + vy*vy + vz*vz)
 end
 
+local mc_cache = {}
 local function get_mc()
+  local mc = mc_cache[hand_side]
+  if mc and live(mc) then return mc end
   local pawn = FindFirstOf("BP_VR_Pawn_C") or FindFirstOf("BP_Pawn_Base_C")
-  return pawn and pawn:Get(hand_side)
+  mc = pawn and pawn:Get(hand_side)
+  mc_cache[hand_side] = mc
+  return mc
 end
 
 local function hand_loc()
@@ -435,13 +510,16 @@ end
 local function hand_pose()
   local mc = get_mc()
   if not live(mc) then return nil end
-  local p, r, u
+  local p, right, up
   pcall(function()
-    p = mc:Call("K2_GetComponentLocation")
-    r = mc:Call("GetRightVector")
-    u = mc:Call("GetUpVector")
+    local q = mc:Call("K2_GetComponentLocation")
+    if q then p = {X=q.X, Y=q.Y, Z=q.Z} end
+    local r = mc:Call("GetRightVector")
+    if r then right = {X=r.X, Y=r.Y, Z=r.Z} end
+    local u = mc:Call("GetUpVector")
+    if u then up = {X=u.X, Y=u.Y, Z=u.Z} end
   end)
-  return p, r, u
+  return p, right, up
 end
 
 -- Convert a WORLD direction to a unit direction in struct space (cabinet basis then
@@ -478,11 +556,25 @@ end
 local function steer_ball(bs, tx, ty, tz)
   local cx, cy, cz = ball_pos(bs)
   if not (finite(cx) and finite(cy) and finite(cz)) then return end
-  local vx = (tx - cx) * STEER_GAIN
-  local vy = (ty - cy) * STEER_GAIN
-  local vz = (tz - cz) * STEER_GAIN
-  local sp = math.sqrt(vx*vx + vy*vy + vz*vz)
-  if sp > STEER_VMAX then local k = STEER_VMAX / sp; vx = vx*k; vy = vy*k; vz = vz*k end
+  -- Drive the native ball through its velocity so the game's own collision
+  -- solver resolves rails, bumpers, ramps and flippers. Writing position made
+  -- the ball pass through obstacles; zeroing velocity made it feel dead.
+  local vx, vy, vz = (tx-cx)*STEER_GAIN, (ty-cy)*STEER_GAIN, (tz-cz)*STEER_GAIN
+  local previous = prev_targets[bs]
+  if previous then
+    local dx, dy, dz = tx-previous[1], ty-previous[2], tz-previous[3]
+    -- A sudden tracking correction must never become a launch impulse.
+    if dx*dx + dy*dy + dz*dz < 0.05*0.05 then
+      local lead = HAND_LEAD / 0.011
+      vx, vy, vz = vx + dx*lead, vy + dy*lead, vz + dz*lead
+    end
+  end
+  prev_targets[bs] = {tx, ty, tz}
+  local speed = math.sqrt(vx*vx + vy*vy + vz*vz)
+  if speed > STEER_VMAX then
+    local k = STEER_VMAX/speed
+    vx, vy, vz = vx*k, vy*k, vz*k
+  end
   MemWriteFloat(bs+0x38, vx); MemWriteFloat(bs+0x3C, vy); MemWriteFloat(bs+0x40, vz)
 end
 
@@ -536,24 +628,16 @@ end
 local function start_loop()
   if loop_active then return end
   loop_active = true
-  LoopAsync(11, function()   -- ~90 Hz while steering; throttled to ~30 Hz when idle
+  local loop_handle, loop_interval = nil, 33
+  loop_handle = LoopAsync(33, function()   -- 30 Hz idle, 90 Hz while steering
     if _G._FM_GEN ~= MY_GEN then return true end   -- superseded by a newer reload -> die
     if not enabled then loop_active = false; grabbing = false; grab_h0 = nil; return true end
 
-    -- ── IDLE THROTTLE ────────────────────────────────────────────────────────
-    -- This body used to run at the full 90 Hz ALL THE TIME: the not-gripping path
-    -- returns false (= keep looping), so every tick still paid get_S() + an
-    -- OVRPlugin grip poll + Lua dispatch on the GAME THREAD even with both hands
-    -- empty. That is ~90 wasted passes/sec for the entire session, which is pure
-    -- frame-time for the 99% of play where nobody is grabbing a ball.
-    -- While actually steering we keep the full rate (it is a physics chase and
-    -- needs it). Idle, a third of that is plenty: worst-case grab detection is
-    -- delayed ~22ms, which is imperceptible, and idle cost drops by ~66%.
-    if not grabbing then
-      idle_tick = (idle_tick or 0) + 1
-      if idle_tick % 3 ~= 0 then return false end
-    else
-      idle_tick = 0
+    local wanted_interval = grabbing and 11 or 33
+    if wanted_interval ~= loop_interval and SetDelayedActionInterval then
+      if SetDelayedActionInterval(loop_handle, wanted_interval) then
+        loop_interval = wanted_interval
+      end
     end
 
     local s = get_S(); if s == 0 then grabbing = false; grab_h0 = nil; return false end
@@ -561,11 +645,11 @@ local function start_loop()
     -- activation gate: hold grip (or bridge force). Whichever hand grips steers.
     local side = grip_state()
     if not side and force then side = force_side end
-    if not side then grabbing = false; grab_lock = nil; grab_S0 = nil; grab_L0 = nil; grabbed = {}; prev_hand = nil; return false end
+    if not side then grabbing = false; grab_lock = nil; grab_S0 = nil; grab_L0 = nil; grabbed = {}; prev_targets = {}; prev_hand = nil; return false end
     hand_side = (side == "left") and "MC_Left" or "MC_Right"
 
     local cab = get_cabinet(); if not cab then grabbing = false; grab_lock = nil; return false end
-    local hl, hr, hu = hand_pose(); if not hl then grabbing = false; grab_lock = nil; return false end
+    local hl, hand_right, hand_up = hand_pose(); if not hl then grabbing = false; grab_lock = nil; return false end
 
     -- Reject controller TRACKING GLITCHES: the hand can't physically jump >40cm in one
     -- 11ms frame (that's 36 m/s). When the read teleports (e.g. tracking loss returned a
@@ -612,16 +696,19 @@ local function start_loop()
     -- Build the ball formation's axes from the HAND's orientation (in struct space):
     -- twisting your wrist rotates rx/ux, so the multiball cluster rotates in 3D with
     -- your hand. Falls back to struct X/Z if orientation isn't available.
-    local cf, cr, cu
-    pcall(function()
-      cf = cab:Call("GetActorForwardVector"); cr = cab:Call("GetActorRightVector"); cu = cab:Call("GetActorUpVector")
-    end)
-    local rx, ry, rz, ux, uy, uz
-    if cf and cr and cu then
-      rx, ry, rz = struct_dir(cf, cr, cu, hr)
-      ux, uy, uz = struct_dir(cf, cr, cu, hu)
+    local rx, ry, rz, ux, uy, uz = 1, 0, 0, 0, 0, 1
+    if hand_right and hand_up and cab_basis and cab_basis.cab == cab then
+      local b = cab_basis
+      local hrx, hry, hrz = struct_dir(b.fwd, b.rgt, b.up, hand_right)
+      local hux, huy, huz = struct_dir(b.fwd, b.rgt, b.up, hand_up)
+      if hrx and hux then
+        rx, ry, rz, ux, uy, uz = hrx, hry, hrz, hux, huy, huz
+      end
     end
-    if not (rx and ux) then rx, ry, rz = 1, 0, 0; ux, uy, uz = 0, 0, 1 end
+    local fx, fy, fz = ry*uz-rz*uy, rz*ux-rx*uz, rx*uy-ry*ux
+    local flen = math.sqrt(fx*fx + fy*fy + fz*fz)
+    if flen > 0.1 then fx, fy, fz = fx/flen, fy/flen, fz/flen
+    else fx, fy, fz = 0, 0, 0 end
 
     grabbing = true
     -- Three-signal grab, robust against table-locked balls:
@@ -641,9 +728,11 @@ local function start_loop()
       if is_parked(x, y) then grabbed[bs] = nil; return end       -- drained -> release
       if grabbed[bs] or ball_speed(bs) > MOVE_THRESH then
         grabbed[bs] = true
-        local a = (n % 3 - 1) * SPREAD
-        local b = (math.floor(n / 3) - 1) * SPREAD
-        steer_ball(bs, tx + a*rx + b*ux, ty + a*ry + b*uy, tz + a*rz + b*uz)
+        local a = n == 0 and 0 or (n % 3 - 1) * SPREAD
+        local b = n == 0 and 0 or (math.floor(n / 3) - 1) * SPREAD
+        steer_ball(bs, tx + GRIP_FORWARD*fx + (GRIP_UP+b)*ux + a*rx,
+                       ty + GRIP_FORWARD*fy + (GRIP_UP+b)*uy + a*ry,
+                       tz + GRIP_FORWARD*fz + (GRIP_UP+b)*uz + a*rz)
         n = n + 1
       end
     end)
@@ -688,10 +777,19 @@ local function start_prewarm()
 end
 
 -- ── Arm / disarm ─────────────────────────────────────────────────────────────
+local ovr_loop_active = false
 local function arm()
   enabled = true
   install_capture()
   ovr_setup()
+  if not ovr_loop_active then
+    ovr_loop_active = true
+    LoopAsync(50, function()
+      if _G._FM_GEN ~= MY_GEN then ovr_loop_active = false; return true end
+      if enabled then ovr_poll() end
+      return false
+    end)
+  end
   epi_init()
   start_loop()
   start_prewarm()   -- resolve cabinet + calibrate off the grip path (no first-grip freeze)
@@ -705,6 +803,7 @@ local function disarm()
   grab_S0 = nil
   grab_L0 = nil
   grabbed = {}
+  prev_targets = {}
 end
 
 -- ── Bridge commands ─────────────────────────────────────────────────────────
@@ -776,6 +875,21 @@ pcall(function() RegisterCommand("finger_grip", function()
   ovr_poll()
   return string.format("OVR grip R=%.3f L=%.3f (ok=%s base=0x%X buf=0x%X mask=0x%X) | state=%s",
     OVR.r or -1, OVR.l or -1, tostring(OVR.ok), OVR.base or 0, OVR.buf or 0, OVR.mask, tostring(grip_state()))
+end) end)
+
+pcall(function() RegisterCommand("finger_grip_hw", function()
+  local ok = ovr_poll()
+  return string.format("hw=%s result=%s rc=%s connected=0x%X grip R=%.3f L=%.3f mask=0x%X state=%s",
+    tostring(OVR.ok), tostring(ok), tostring(OVR.rc), MemReadU64(OVR.rbuf) & 0xFFFFFFFF,
+    OVR.r or -1, OVR.l or -1, OVR.mask, tostring(grip_state()))
+end) end)
+
+pcall(function() RegisterCommand("finger_input_diag", function()
+  local state = grip_state() or "none"
+  local vr = (EPI.gr ~= 0 and EPI.addr ~= 0) and action_val(EPI.gr, "pr") or 0
+  local vl = (EPI.gl ~= 0 and EPI.addr ~= 0) and action_val(EPI.gl, "pl") or 0
+  return string.format("EPI=0x%X right=0x%X left=0x%X slots=0x%X/0x%X val=%.3f/%.3f state=%s",
+    EPI.addr, EPI.gr, EPI.gl, EPI.pr, EPI.pl, vr, vl, state)
 end) end)
 
 pcall(function() RegisterCommand("finger_ovrmask", function(m)

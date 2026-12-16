@@ -211,6 +211,15 @@ namespace lua_bindings
         return cls && ue::is_valid_ptr(cls);
     }
 
+    // The class filters below visit every slot in GUObjectArray. Resolving an
+    // FName for every unrelated object made each FindAllOf call stall the game
+    // thread. Check only raw lifecycle fields until a class actually matches.
+    static bool is_bulk_scan_candidate(ue::UObject *obj)
+    {
+        return obj && ue::is_valid_ptr(obj)
+            && !(ue::uobj_get_flags(obj) & BULK_SCAN_UNSAFE_FLAGS);
+    }
+
     static void warn_bridge_bulk_scan(const char *api_name, int32_t live_count)
     {
         if (!adb_bridge::is_game_thread_command_active())
@@ -229,7 +238,8 @@ namespace lua_bindings
 
     // ═══ CallNative implementation — ARM64 ABI dispatch ═════════════════════
     // Uses inline assembly or function pointer casting to marshal args
-    // Supports: p=pointer, i=int32, u=uint32, f=float, d=double, b=bool, v=void
+    // Supports: p=pointer, s=UTF-8 C string, i=int32, u=uint32,
+    // f=float, d=double, b=bool, v=void
     static sol::object call_native_impl(sol::this_state ts, void *addr,
                                         const std::string &sig, sol::variadic_args va)
     {
@@ -245,6 +255,29 @@ namespace lua_bindings
         // e.g. "v" = void(), "ip" = int32(ptr), "ppp" = ptr(ptr,ptr)
         char ret_type = (sig.empty()) ? 'v' : sig[0];
         std::string arg_types = (sig.size() > 1) ? sig.substr(1) : "";
+        if (arg_types.size() != va.size())
+        {
+            logger::log_error("LUA", "CallNative: signature expects %zu arguments, received %zu",
+                              arg_types.size(), va.size());
+            return sol::nil;
+        }
+        int integer_args = 0, vector_args = 0;
+        for (char type : arg_types)
+        {
+            if (type == 'f' || type == 'd') ++vector_args;
+            else if (type == 'p' || type == 's' || type == 'i' || type == 'u' || type == 'b') ++integer_args;
+            else
+            {
+                logger::log_error("LUA", "CallNative: unsupported argument type '%c'", type);
+                return sol::nil;
+            }
+        }
+        if (integer_args > 8 || vector_args > 8)
+        {
+            logger::log_error("LUA", "CallNative: signature exceeds register arguments (x=%d, v=%d)",
+                              integer_args, vector_args);
+            return sol::nil;
+        }
 
         // Collect args into registers — ARM64 passes first 8 int/ptr in x0-x7,
         // float/double in v0-v7. d_bits holds the RAW 64-bit contents each vector
@@ -256,6 +289,10 @@ namespace lua_bindings
         // right value for both, since s_n is just the low half of v_n.
         uint64_t x_regs[8] = {0};
         uint64_t d_bits[8] = {0};
+        // Keep C-string storage alive and stable until the native call returns.
+        // Reserve avoids invalidating c_str() pointers as arguments are parsed.
+        std::vector<std::string> string_args;
+        string_args.reserve(arg_types.size());
         int x_idx = 0;
         int d_idx = 0;
 
@@ -266,6 +303,24 @@ namespace lua_bindings
 
             switch (at)
             {
+            case 's': // const char* (UTF-8, zero terminated)
+                if (x_idx < 8)
+                {
+                    if (!arg.is<std::string>())
+                    {
+                        logger::log_error("LUA", "CallNative: argument %zu must be a string", i + 1);
+                        return sol::nil;
+                    }
+                    std::string value = arg.as<std::string>();
+                    if (value.find('\0') != std::string::npos)
+                    {
+                        logger::log_error("LUA", "CallNative: argument %zu contains a NUL byte", i + 1);
+                        return sol::nil;
+                    }
+                    string_args.push_back(std::move(value));
+                    x_regs[x_idx++] = reinterpret_cast<uint64_t>(string_args.back().c_str());
+                }
+                break;
             case 'p': // pointer / UObject*
                 if (x_idx < 8)
                 {
@@ -457,6 +512,21 @@ namespace lua_bindings
             return sol::make_object(lua, result_int != 0);
         case 'p':
             return sol::make_object(lua, sol::lightuserdata_value(reinterpret_cast<void *>(result_int)));
+        case 's':
+        {
+            const char *value = reinterpret_cast<const char *>(result_int);
+            if (!value || !ue::is_mapped_ptr(value))
+                return sol::nil;
+            // Native SDK strings are borrowed and may be malformed. Limit reads
+            // so a bad return cannot scan arbitrary process memory indefinitely.
+            const size_t length = strnlen(value, 4096);
+            if (length == 4096)
+            {
+                logger::log_error("LUA", "CallNative: unterminated string return @ %p", value);
+                return sol::nil;
+            }
+            return sol::make_object(lua, std::string(value, length));
+        }
         case 'f':
             return sol::make_object(lua, static_cast<float>(result_float));
         case 'd':
@@ -667,11 +737,13 @@ namespace lua_bindings
         int32_t count = reflection::get_live_object_count();
         for (int32_t i = 0; i < count; i++) {
             ue::UObject* obj = reflection::get_object_by_index(i);
-            if (!is_safe_bulk_scan_object(obj)) continue;
+            if (!is_bulk_scan_candidate(obj)) continue;
 
             ue::UClass* cls = ue::uobj_get_class(obj);
-            while (cls) {
+            if (!cls || !ue::is_valid_ptr(cls)) continue;
+            for (unsigned depth = 0; cls && depth < 64 && ue::is_valid_ptr(cls); ++depth) {
                 if (cls == target_cls) {
+                    if (!is_safe_bulk_scan_object(obj)) break;
                     return lua_uobject::wrap_or_nil(lua, obj);
                 }
                 cls = reinterpret_cast<ue::UClass*>(
@@ -683,7 +755,9 @@ namespace lua_bindings
 
         // ── FindAllOf — returns ALL live instances of a class ────────────────
         // When use_isa=true, also matches subclasses (IsA-style hierarchy walk).
-        lua.set_function("FindAllOf", [](sol::this_state ts, const std::string &raw_class, sol::optional<bool> use_isa_opt) -> sol::object
+        lua.set_function("FindAllOf", [](sol::this_state ts, const std::string &raw_class,
+                                          sol::optional<bool> use_isa_opt,
+                                          sol::optional<bool> direct_opt) -> sol::object
                          {
         sol::state_view lua(ts);
         bool use_isa = use_isa_opt.value_or(false);
@@ -700,14 +774,23 @@ namespace lua_bindings
             warn_bridge_bulk_scan("FindAllOf(..., true)", count);
             for (int32_t i = 0; i < count; i++) {
                 ue::UObject* obj = reflection::get_object_by_index(i);
-                if (!is_safe_bulk_scan_object(obj)) continue;
+                if (!is_bulk_scan_candidate(obj)) continue;
                 ue::UClass* cls = ue::uobj_get_class(obj);
-                while (cls) {
-                    if (cls == target_cls) { instances.push_back(obj); break; }
+                if (!cls || !ue::is_valid_ptr(cls)) continue;
+                for (unsigned depth = 0; cls && depth < 64 && ue::is_valid_ptr(cls); ++depth) {
+                    if (cls == target_cls) {
+                        if (is_safe_bulk_scan_object(obj)) instances.push_back(obj);
+                        break;
+                    }
                     cls = reinterpret_cast<ue::UClass*>(
                         ue::ustruct_get_super(reinterpret_cast<ue::UStruct*>(cls)));
                 }
             }
+        } else if (direct_opt.value_or(false)) {
+            // Use the live GUObjectArray directly. Callers can choose this when
+            // rebuilding a class's instance cache is slower than a pointer
+            // comparison scan (for example, large data-asset collections).
+            instances = reflection::find_all_instances(class_name);
         } else {
             // Exact match: try rebuilder cache first (fast path)
             auto* rc = rebuilder::rebuild(class_name);
@@ -732,13 +815,58 @@ namespace lua_bindings
         }
         return sol::make_object(lua, t); });
 
+        // FindAllOfSlice(class, startIndex, budget, includeSubclasses?)
+        // A bounded GUObjectArray walk for VR mods. The caller resumes at
+        // result.next on a later game tick, avoiding a full-world frame stall.
+        lua.set_function("FindAllOfSlice", [](sol::this_state ts, const std::string &raw_class,
+                                               int32_t start_index, int32_t budget,
+                                               sol::optional<bool> use_isa_opt) -> sol::table
+                         {
+        sol::state_view lua(ts);
+        sol::table result = lua.create_table();
+        sol::table items = lua.create_table();
+        result["items"] = items;
+        const std::string class_name = normalize_class_name(raw_class);
+        ue::UClass* target = reflection::find_class_ptr(class_name);
+        if (!target) target = reflection::find_class_ptr(class_name + "_C");
+        const int32_t count = reflection::get_live_object_count();
+        int32_t begin = std::clamp(start_index, 0, count);
+        int32_t batch = std::clamp(budget, 1, 8192);
+        int32_t end = begin + std::min(batch, count - begin);
+        int item_index = 0;
+        if (target) {
+            for (int32_t i = begin; i < end; ++i) {
+                ue::UObject* obj = reflection::get_object_by_index(i);
+                if (!is_bulk_scan_candidate(obj)) continue;
+                ue::UClass* cls = ue::uobj_get_class(obj);
+                if (!cls || !ue::is_valid_ptr(cls)) continue;
+                bool matches = false;
+                if (use_isa_opt.value_or(false)) {
+                    ue::UClass* cur = cls;
+                    for (unsigned depth = 0; cur && depth < 64 && ue::is_valid_ptr(cur); ++depth) {
+                        if (cur == target) { matches = true; break; }
+                        cur = reinterpret_cast<ue::UClass*>(
+                            ue::ustruct_get_super(reinterpret_cast<ue::UStruct*>(cur)));
+                    }
+                } else {
+                    matches = cls == target;
+                }
+                if (!matches || !is_safe_bulk_scan_object(obj)) continue;
+                items[++item_index] = lua_uobject::wrap_or_nil(lua, obj);
+            }
+        }
+        result["next"] = end;
+        result["done"] = (end >= count);
+        result["total"] = count;
+        return result; });
+
         // ── ExecuteInGameThread — queues a function to run on the game thread ─
         // The queue is drained on every ProcessEvent call (which IS the game thread).
         // This is essential for UE4SS-style mods that need thread safety.
         lua.set_function("ExecuteInGameThread", [](sol::function callback)
                          { pe_hook::queue_game_thread([callback]()
                                                       {
-            auto result = callback();
+            auto result = sol::protected_function(callback)();
             if (!result.valid()) {
                 sol::error err = result;
                 logger::log_error("LUA", "ExecuteInGameThread callback error: %s", err.what());
@@ -793,7 +921,7 @@ namespace lua_bindings
                 if (!match) return;
                 lua_uobject::LuaUObject wrapped;
                 wrapped.ptr = self;
-                auto result = callback(wrapped);
+                auto result = sol::protected_function(callback)(wrapped);
                 if (!result.valid()) {
                     sol::error err = result;
                     logger::log_error("LUA", "NotifyOnNewObject(%s) error: %s",
@@ -821,7 +949,7 @@ namespace lua_bindings
                 if (!match) return;
                 lua_uobject::LuaUObject wrapped;
                 wrapped.ptr = self;
-                auto result = callback(wrapped);
+                auto result = sol::protected_function(callback)(wrapped);
                 if (!result.valid()) {
                     sol::error err = result;
                     logger::log_error("LUA", "NotifyOnNewObject(%s/BeginPlay) error: %s",
@@ -889,8 +1017,7 @@ namespace lua_bindings
         // FName NAME_None = {0, 0}
         ue::FName fname_none = {0, 0};
 
-        ue::UObject* constructed = symbols::StaticConstructObject(
-            cls, outer, fname_none, 0, 0, nullptr, false, nullptr, false);
+        ue::UObject* constructed = symbols::construct_object(cls, outer, fname_none);
 
         if (!constructed) {
             logger::log_error("LUA", "ConstructObject: returned null");
@@ -1409,7 +1536,7 @@ namespace lua_bindings
                 [callback](ue::UObject* obj, const std::string& pn, void* old_val, void* new_val) -> bool {
                     lua_uobject::LuaUObject wrapped;
                     wrapped.ptr = obj;
-                    auto result = callback(wrapped, pn);
+                    auto result = sol::protected_function(callback)(wrapped, pn);
                     if (result.valid() && result.get_type() == sol::type::boolean) {
                         return result.get<bool>();
                     }
@@ -1428,7 +1555,7 @@ namespace lua_bindings
                 pre_cb = [pre_fn](ue::UObject* self, ue::UFunction* func, void* parms) -> bool {
                     lua_uobject::LuaUObject wrapped;
                     wrapped.ptr = self;
-                    auto result = pre_fn(wrapped);
+                    auto result = sol::protected_function(pre_fn)(wrapped);
                     if (result.valid()) {
                         if (result.get_type() == sol::type::string) {
                             std::string s = result;
@@ -1517,7 +1644,7 @@ namespace lua_bindings
                 };
                 context["__self"] = wrapped;
 
-                auto result = callback(context, sol::lightuserdata_value(parms));
+                auto result = sol::protected_function(callback)(context, sol::lightuserdata_value(parms));
                 if (!result.valid()) {
                     sol::error err = result;
                     logger::log_error("LUA", "RegisterHook(%s) callback error: %s",
@@ -1557,7 +1684,7 @@ namespace lua_bindings
                 [pre_fn, func_path](ue::UObject* self, ue::UFunction* func, void* parms) -> bool {
                     lua_uobject::LuaUObject wrapped;
                     wrapped.ptr = self;
-                    auto result = pre_fn(wrapped, sol::lightuserdata_value(parms));
+                    auto result = sol::protected_function(pre_fn)(wrapped, sol::lightuserdata_value(parms));
                     if (result.valid()) {
                         if (result.get_type() == sol::type::string) {
                             std::string s = result;
@@ -1611,7 +1738,7 @@ namespace lua_bindings
         auto id = pe_hook::register_pre(func_path, [callback, func_path](ue::UObject* self, ue::UFunction* func, void* parms) -> bool {
             lua_uobject::LuaUObject wrapped;
             wrapped.ptr = self;
-            auto result = callback(wrapped, sol::lightuserdata_value(func), sol::lightuserdata_value(parms));
+            auto result = sol::protected_function(callback)(wrapped, sol::lightuserdata_value(func), sol::lightuserdata_value(parms));
             if (result.valid()) {
                 if (result.get_type() == sol::type::string) {
                     std::string s = result;
@@ -1656,7 +1783,7 @@ namespace lua_bindings
         auto id = pe_hook::register_post(func_path, [callback, func_path](ue::UObject* self, ue::UFunction* func, void* parms) {
             lua_uobject::LuaUObject wrapped;
             wrapped.ptr = self;
-            auto result = callback(wrapped, sol::lightuserdata_value(func), sol::lightuserdata_value(parms));
+            auto result = sol::protected_function(callback)(wrapped, sol::lightuserdata_value(func), sol::lightuserdata_value(parms));
             if (!result.valid()) {
                 sol::error err = result;
                 logger::log_error("LUA", "RegisterPostHook(%s) error: %s",
@@ -1814,19 +1941,19 @@ namespace lua_bindings
 
                     // Call with the built arg list
                     switch (args.size()) {
-                        case 0: { auto r = pre_fn(); process_pre_result(r); break; }
-                        case 1: { auto r = pre_fn(args[0]); process_pre_result(r); break; }
-                        case 2: { auto r = pre_fn(args[0], args[1]); process_pre_result(r); break; }
-                        case 3: { auto r = pre_fn(args[0], args[1], args[2]); process_pre_result(r); break; }
-                        case 4: { auto r = pre_fn(args[0], args[1], args[2], args[3]); process_pre_result(r); break; }
-                        case 5: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4]); process_pre_result(r); break; }
-                        case 6: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5]); process_pre_result(r); break; }
-                        case 7: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_pre_result(r); break; }
-                        default:{ auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_pre_result(r); break; }
+                        case 0: { auto r = sol::protected_function(pre_fn)(); process_pre_result(r); break; }
+                        case 1: { auto r = sol::protected_function(pre_fn)(args[0]); process_pre_result(r); break; }
+                        case 2: { auto r = sol::protected_function(pre_fn)(args[0], args[1]); process_pre_result(r); break; }
+                        case 3: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2]); process_pre_result(r); break; }
+                        case 4: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3]); process_pre_result(r); break; }
+                        case 5: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4]); process_pre_result(r); break; }
+                        case 6: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5]); process_pre_result(r); break; }
+                        case 7: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_pre_result(r); break; }
+                        default:{ auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_pre_result(r); break; }
                     }
                 } else {
                     // Legacy mode — pass all 8 X registers as lightuserdata
-                    auto r = pre_fn(
+                    auto r = sol::protected_function(pre_fn)(
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[2])),
@@ -1904,14 +2031,14 @@ namespace lua_bindings
                 // Helper: call post_fn with a vector of args
                 auto call_with_args = [&](std::vector<sol::object>& args) {
                     switch (args.size()) {
-                        case 1: { auto r = post_fn(args[0]); process_post_result(r); break; }
-                        case 2: { auto r = post_fn(args[0], args[1]); process_post_result(r); break; }
-                        case 3: { auto r = post_fn(args[0], args[1], args[2]); process_post_result(r); break; }
-                        case 4: { auto r = post_fn(args[0], args[1], args[2], args[3]); process_post_result(r); break; }
-                        case 5: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4]); process_post_result(r); break; }
-                        case 6: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5]); process_post_result(r); break; }
-                        case 7: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_post_result(r); break; }
-                        default:{ auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_post_result(r); break; }
+                        case 1: { auto r = sol::protected_function(post_fn)(args[0]); process_post_result(r); break; }
+                        case 2: { auto r = sol::protected_function(post_fn)(args[0], args[1]); process_post_result(r); break; }
+                        case 3: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2]); process_post_result(r); break; }
+                        case 4: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3]); process_post_result(r); break; }
+                        case 5: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4]); process_post_result(r); break; }
+                        case 6: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5]); process_post_result(r); break; }
+                        case 7: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_post_result(r); break; }
+                        default:{ auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_post_result(r); break; }
                     }
                 };
 
@@ -1923,7 +2050,7 @@ namespace lua_bindings
                     } else {
                         // No arg signature but float return — pass ret_d0 as number
                         // followed by all X args as lightuserdata
-                        auto r = post_fn(
+                        auto r = sol::protected_function(post_fn)(
                             ctx.ret_d0,
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
@@ -1944,7 +2071,7 @@ namespace lua_bindings
                         call_with_args(args);
                     } else {
                         // Full legacy mode — all lightuserdata
-                        auto r = post_fn(
+                        auto r = sol::protected_function(post_fn)(
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.ret_x0)),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
@@ -2040,18 +2167,18 @@ namespace lua_bindings
                         else { if (di < 8) { args.push_back(sol::make_object(lua, ctx.d[di])); di++; } }
                     }
                     switch (args.size()) {
-                        case 0: { auto r = pre_fn(); process_pre_result(r); break; }
-                        case 1: { auto r = pre_fn(args[0]); process_pre_result(r); break; }
-                        case 2: { auto r = pre_fn(args[0], args[1]); process_pre_result(r); break; }
-                        case 3: { auto r = pre_fn(args[0], args[1], args[2]); process_pre_result(r); break; }
-                        case 4: { auto r = pre_fn(args[0], args[1], args[2], args[3]); process_pre_result(r); break; }
-                        case 5: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4]); process_pre_result(r); break; }
-                        case 6: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5]); process_pre_result(r); break; }
-                        case 7: { auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_pre_result(r); break; }
-                        default:{ auto r = pre_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_pre_result(r); break; }
+                        case 0: { auto r = sol::protected_function(pre_fn)(); process_pre_result(r); break; }
+                        case 1: { auto r = sol::protected_function(pre_fn)(args[0]); process_pre_result(r); break; }
+                        case 2: { auto r = sol::protected_function(pre_fn)(args[0], args[1]); process_pre_result(r); break; }
+                        case 3: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2]); process_pre_result(r); break; }
+                        case 4: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3]); process_pre_result(r); break; }
+                        case 5: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4]); process_pre_result(r); break; }
+                        case 6: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5]); process_pre_result(r); break; }
+                        case 7: { auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_pre_result(r); break; }
+                        default:{ auto r = sol::protected_function(pre_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_pre_result(r); break; }
                     }
                 } else {
-                    auto r = pre_fn(
+                    auto r = sol::protected_function(pre_fn)(
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
                         sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[2])),
@@ -2098,14 +2225,14 @@ namespace lua_bindings
                 };
                 auto call_with_args = [&](std::vector<sol::object>& args) {
                     switch (args.size()) {
-                        case 1: { auto r = post_fn(args[0]); process_post_result(r); break; }
-                        case 2: { auto r = post_fn(args[0], args[1]); process_post_result(r); break; }
-                        case 3: { auto r = post_fn(args[0], args[1], args[2]); process_post_result(r); break; }
-                        case 4: { auto r = post_fn(args[0], args[1], args[2], args[3]); process_post_result(r); break; }
-                        case 5: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4]); process_post_result(r); break; }
-                        case 6: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5]); process_post_result(r); break; }
-                        case 7: { auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_post_result(r); break; }
-                        default:{ auto r = post_fn(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_post_result(r); break; }
+                        case 1: { auto r = sol::protected_function(post_fn)(args[0]); process_post_result(r); break; }
+                        case 2: { auto r = sol::protected_function(post_fn)(args[0], args[1]); process_post_result(r); break; }
+                        case 3: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2]); process_post_result(r); break; }
+                        case 4: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3]); process_post_result(r); break; }
+                        case 5: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4]); process_post_result(r); break; }
+                        case 6: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5]); process_post_result(r); break; }
+                        case 7: { auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6]); process_post_result(r); break; }
+                        default:{ auto r = sol::protected_function(post_fn)(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]); process_post_result(r); break; }
                     }
                 };
                 if (has_sig && sig.float_return) {
@@ -2113,7 +2240,7 @@ namespace lua_bindings
                         auto args = build_post_args(sol::make_object(lua, ctx.ret_d0));
                         call_with_args(args);
                     } else {
-                        auto r = post_fn(ctx.ret_d0,
+                        auto r = sol::protected_function(post_fn)(ctx.ret_d0,
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[2])),
@@ -2130,7 +2257,7 @@ namespace lua_bindings
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.ret_x0))));
                         call_with_args(args);
                     } else {
-                        auto r = post_fn(
+                        auto r = sol::protected_function(post_fn)(
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.ret_x0)),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[0])),
                             sol::lightuserdata_value(reinterpret_cast<void*>(ctx.x[1])),
@@ -2267,6 +2394,22 @@ namespace lua_bindings
         lua.set_function("InstallNullBLRX8Guard", [](void* site, const std::string& name) -> bool {
             return native_hooks::install_null_blr_x8_guard(
                 reinterpret_cast<uintptr_t>(site), name.c_str());
+        });
+
+        lua.set_function("InstallVTablePreflightGuard", [](void* function, unsigned object_arg,
+                                                             sol::table slot_table,
+                                                             const std::string& name) -> bool {
+            std::vector<uint32_t> slots;
+            const size_t count = slot_table.size();
+            if (count == 0 || count > 16) return false;
+            slots.reserve(count);
+            for (size_t i = 1; i <= count; ++i) {
+                sol::object value = slot_table[i];
+                if (!value.is<uint32_t>()) return false;
+                slots.push_back(value.as<uint32_t>());
+            }
+            return native_hooks::install_vtable_preflight_guard(
+                function, object_arg, slots, name.c_str()) != 0;
         });
 
         // ── InstallCutVillagerFix — make the CUT GANADO VILLAGERS spawn ─────
@@ -3057,6 +3200,21 @@ namespace lua_bindings
         if (!addr) return sol::nil;
         return sol::make_object(lua, sol::lightuserdata_value(addr)); });
 
+        // Resolve an exported function from an already loaded native library.
+        // Unlike Resolve(), this is not restricted to libUnreal.so and follows
+        // the installed library's symbol table across game updates.
+        lua.set_function("ResolveLibrarySymbol", [](sol::this_state ts,
+            const std::string &library, const std::string &symbol) -> sol::object {
+            sol::state_view lua(ts);
+            if (library.empty() || symbol.empty()) return sol::nil;
+            void *handle = dlopen(library.c_str(), RTLD_NOW | RTLD_NOLOAD);
+            if (!handle) return sol::nil;
+            void *addr = dlsym(handle, symbol.c_str());
+            dlclose(handle);
+            if (!addr) return sol::nil;
+            return sol::make_object(lua, sol::lightuserdata_value(addr));
+        });
+
         lua.set_function("FindPattern", [](sol::this_state ts, const std::string &pattern) -> sol::object
                          {
         sol::state_view lua(ts);
@@ -3089,21 +3247,58 @@ namespace lua_bindings
             if (s_mem_fd < 0) s_mem_fd = open("/proc/self/mem", O_RDWR);
             return s_mem_fd;
         };
-        lua.set_function("MemReadU64", [get_mem_fd](int64_t addr) -> int64_t {
+        lua.set_function("MemReadU64", [get_mem_fd](sol::object addr_arg) -> int64_t {
+            // A table unload can invalidate a mod's cached physics pointer between
+            // callbacks. Do not let Sol's typed-argument checker call luaL_error:
+            // its debug-stack walk has crashed the GameThread on Quest.
+            if (addr_arg.get_type() != sol::type::number) {
+                static bool warned_bad_memread = false;
+                if (!warned_bad_memread) {
+                    warned_bad_memread = true;
+                    logger::log_warn("MEM", "MemReadU64 rejected non-numeric address (type %d)",
+                        static_cast<int>(addr_arg.get_type()));
+                }
+                return 0;
+            }
+            int64_t addr = addr_arg.as<int64_t>();
             int fd = get_mem_fd(); if (fd < 0) return 0;
             uint64_t v = 0;
             if (pread64(fd, &v, 8, (off64_t)(uintptr_t)addr) != 8) return 0;
             return (int64_t)v; });
-        lua.set_function("MemReadFloat", [get_mem_fd](int64_t addr) -> double {
+        lua.set_function("MemReadFloat", [get_mem_fd](sol::object addr_arg) -> double {
+            if (addr_arg.get_type() != sol::type::number) return 0.0;
+            int64_t addr = addr_arg.as<int64_t>();
             int fd = get_mem_fd(); if (fd < 0) return 0.0;
             float v = 0.0f;
             if (pread64(fd, &v, 4, (off64_t)(uintptr_t)addr) != 4) return 0.0;
             return (double)v; });
-        lua.set_function("MemWriteFloat", [get_mem_fd](int64_t addr, double val) -> bool {
+        lua.set_function("MemWriteFloat", [get_mem_fd](sol::object addr_arg, sol::object val_arg) -> bool {
+            if (addr_arg.get_type() != sol::type::number ||
+                val_arg.get_type() != sol::type::number) return false;
+            int64_t addr = addr_arg.as<int64_t>();
+            double val = val_arg.as<double>();
             int fd = get_mem_fd(); if (fd < 0) return false;
             float v = (float)val;
             return pwrite64(fd, &v, 4, (off64_t)(uintptr_t)addr) == 4; });
-        lua.set_function("MemWriteU64", [get_mem_fd](int64_t addr, int64_t val) -> bool {
+        lua.set_function("MemWriteU64", [get_mem_fd](sol::object addr_arg, sol::object val_arg) -> bool {
+            // A mod can briefly pass nil while a table or controller is being
+            // destroyed. Reject it here; Sol's typed-argument error path calls
+            // luaL_where/lua_getinfo and has crashed inside Lua on Quest.
+            if (addr_arg.get_type() != sol::type::number ||
+                val_arg.get_type() != sol::type::number)
+            {
+                static bool warned_bad_memwrite = false;
+                if (!warned_bad_memwrite)
+                {
+                    warned_bad_memwrite = true;
+                    logger::log_warn("MEM", "MemWriteU64 rejected non-numeric address/value (types %d/%d)",
+                        static_cast<int>(addr_arg.get_type()), static_cast<int>(val_arg.get_type()));
+                }
+                return false;
+            }
+            int64_t addr = addr_arg.as<int64_t>();
+            int64_t val = val_arg.as<int64_t>();
+            if (addr == 0) return false;
             int fd = get_mem_fd(); if (fd < 0) return false;
             uint64_t v = (uint64_t)val;
             return pwrite64(fd, &v, 8, (off64_t)(uintptr_t)addr) == 8; });
@@ -3339,6 +3534,18 @@ namespace lua_bindings
         lua.set_function("GetLiveObjectCount", []() -> int32_t
                          { return reflection::get_live_object_count(); });
 
+        // Targeted GUObjectArray probe for crash diagnostics. Unlike a full
+        // ForEachUObject scan this examines only one slot and verifies the
+        // object's own InternalIndex before exposing a Lua wrapper.
+        lua.set_function("GetUObjectByIndex", [](sol::this_state ts, int32_t index) -> sol::object
+                         {
+            sol::state_view lua(ts);
+            if (index < 0 || index >= reflection::get_live_object_count()) return sol::nil;
+            ue::UObject* obj = reflection::get_object_by_index(index);
+            if (!is_bulk_scan_candidate(obj) || ue::uobj_get_internal_index(obj) != index)
+                return sol::nil;
+            return lua_uobject::wrap_or_nil(lua, obj); });
+
         // GetSDKCounts() — returns {classes=N, structs=N, enums=N}
         lua.set_function("GetSDKCounts", [](sol::this_state ts) -> sol::table
                          {
@@ -3469,7 +3676,7 @@ namespace lua_bindings
 
             lua_uobject::LuaUObject wrapped;
             wrapped.ptr = obj;
-            auto result = callback(wrapped, name);
+            auto result = sol::protected_function(callback)(wrapped, name);
             // Return true from callback to stop iteration
             if (result.valid() && result.get_type() == sol::type::boolean && result.get<bool>()) break;
         } });
@@ -3554,12 +3761,19 @@ namespace lua_bindings
         lua.set_function("RegisterCommand", [](sol::this_environment te, const std::string &name, sol::function callback)
                          {
         mod_tracker::track_command(mod_from_env(te), name);
-        adb_bridge::register_command(name, [callback](const std::string& args) -> std::string {
+        adb_bridge::register_command(name, [callback, name](const std::string& args) -> std::string {
+            sol::reference no_handler(callback.lua_state(), sol::lua_nil);
+            sol::protected_function safe_callback(callback, std::move(no_handler));
             sol::protected_function_result result;
             if (args.empty()) {
-                result = callback();
+                result = safe_callback();
             } else {
-                result = callback(args);
+                result = safe_callback(args);
+            }
+            if (!result.valid()) {
+                sol::error err = result;
+                logger::log_error("LUA", "RegisterCommand '%s': %s", name.c_str(), err.what());
+                return std::string("error: ") + err.what();
             }
             if (result.valid() && result.return_count() > 0) {
                 sol::object r0 = result[0];
@@ -3581,6 +3795,8 @@ namespace lua_bindings
         mod_tracker::track_command(mod_from_env(te), name);
         adb_bridge::register_command(name, [callback](const std::string& args) -> std::string {
             sol::state_view L(callback.lua_state());
+            sol::reference no_handler(callback.lua_state(), sol::lua_nil);
+            sol::protected_function safe_callback(callback, std::move(no_handler));
 
             // JSON string → Lua value (nil/bool/number/string/array/object)
             std::function<sol::object(const nlohmann::json&)> json_to_lua;
@@ -3626,14 +3842,14 @@ namespace lua_bindings
             sol::protected_function_result result;
             if (!args.empty()) {
                 nlohmann::json j = nlohmann::json::parse(args, nullptr, false);
-                result = j.is_discarded() ? callback(args) : callback(json_to_lua(j));
+                result = j.is_discarded() ? safe_callback(args) : safe_callback(json_to_lua(j));
             } else {
-                result = callback();
+                result = safe_callback();
             }
 
             if (!result.valid()) {
                 sol::error err = result;
-                return std::string("{\"ok\":false,\"error\":\"") + err.what() + "\"}";
+                return nlohmann::json{{"ok", false}, {"error", err.what()}}.dump();
             }
             if (result.return_count() == 0) return std::string("ok");
             sol::object r0 = result[0];

@@ -348,7 +348,8 @@ namespace init
         // ── Load Lua mods ONLY after runtime world is live ─────────────────
         // Prevents early boot execution against Default__ objects and intro-time
         // freezes when mods mutate UI/game state before world readiness.
-        wait_for_runtime_world(90000);
+        if (config::lua_mods_enabled())
+            wait_for_runtime_world(90000);
 
         // ── RE4: getPartsPtr guard — the ENHANCED replacement ──────────────
         // install_getpartsptr_guard now installs ONLY the getPartsPtr DobbyHook,
@@ -385,9 +386,18 @@ namespace init
             }
         }
 
-        logger::log_info("DEFER", "Loading Lua mods (world gate passed or timed out)...");
-        int mods_loaded = mod_loader::load_all();
-        int mods_failed = mod_loader::failed_count();
+        int mods_loaded = 0;
+        int mods_failed = 0;
+        if (config::lua_mods_enabled())
+        {
+            logger::log_info("DEFER", "Loading Lua mods (world gate passed or timed out)...");
+            mods_loaded = mod_loader::load_all();
+            mods_failed = mod_loader::failed_count();
+        }
+        else
+        {
+            logger::log_info("DEFER", "Lua mods disabled by config; skipping mod load");
+        }
         logger::log_info("DEFER", "Mods: %d loaded, %d failed", mods_loaded, mods_failed);
 
         if (notif_ok)
@@ -757,6 +767,35 @@ namespace init
         pattern::init();
         logger::log_info("BOOT", "Pattern scanner initialized");
 
+        // This scheduler vcall can fault while dynamic discovery is still
+        // running. Install its signature-checked guard before that scan rather
+        // than after ProcessEvent/Lua initialization.
+        if (game_profile::detected_game() == game_profile::GameID::PINBALL_FX_VR)
+        {
+            static const uint8_t task_sig[] = {
+                0x17,0xD9,0x74,0xF8, 0xE8,0x02,0x40,0xF9,
+                0xE0,0x03,0x17,0xAA, 0x08,0x5D,0x40,0xF9,
+                0x00,0x01,0x3F,0xD6, 0x60,0x01,0x00,0x36
+            };
+            const uintptr_t base = symbols::lib_base();
+            const uintptr_t known = base + 0x1D50314;
+            uint8_t found[sizeof(task_sig)] = {};
+            uintptr_t task_match = 0;
+            if (base && safe_call::safe_memcpy(found, reinterpret_cast<void*>(known), sizeof(found)) &&
+                std::memcmp(found, task_sig, sizeof(found)) == 0)
+                task_match = known;
+            else {
+                auto matches = pattern::scan_all(
+                    "17 D9 74 F8 E8 02 40 F9 E0 03 17 AA 08 5D 40 F9 "
+                    "00 01 3F D6 60 01 00 36");
+                if (matches.size() == 1)
+                    task_match = reinterpret_cast<uintptr_t>(matches[0]);
+            }
+            logger::log_info("BOOT", "PFXVR early task queue cleanup: %s",
+                task_match && native_hooks::install_invalid_task_queue_cleanup(
+                    task_match + 16, "pfx_task_queue_cleanup") ? "installed" : "unavailable");
+        }
+
         // ── Step 6.1: Initialize AES extractor ─────────────────────────────
         // Pinball FX VR stability: skip AES extractor bootstrap at startup.
         // The extractor performs broad string/memory scanning and installs crypto
@@ -790,8 +829,9 @@ namespace init
             // merged into the game profile as fallbacks (game profile takes priority).
             auto_offsets::init();
             auto discovery = auto_offsets::discover_all();
-            logger::log_info("BOOT", "Auto-offset discovery: %d found, %d failed, version=%s",
-                             discovery.total_discoveries, discovery.failed_discoveries,
+            logger::log_info("BOOT", "Auto-offset discovery: %d found, %d pending optional, %d failed required, version=%s",
+                             discovery.total_discoveries, discovery.pending_discoveries,
+                             discovery.failed_discoveries,
                              discovery.version_string.c_str());
 
             // Apply discoveries to the game profile (only fills gaps)
@@ -844,6 +884,25 @@ namespace init
         // ── Step 9: Initialize native hook subsystem EARLY ──────────────────
         native_hooks::init();
         logger::log_info("BOOT", "Native hook subsystem initialized");
+        // PFXVR can dispatch through a null menu vtable slot during the
+        // reflection walk, before PFX_0_Core.lua has loaded. Install the same
+        // signature-checked call-site guard here, ahead of that walk.
+        if (game_profile::detected_game() == game_profile::GameID::PINBALL_FX_VR)
+        {
+            const uintptr_t base = symbols::lib_base();
+            const uintptr_t site = base + 0x476C550;
+            uint32_t load_insn = 0, call_insn = 0;
+            if (base &&
+                safe_call::safe_memcpy(&load_insn, reinterpret_cast<void *>(site - 4), sizeof(load_insn)) &&
+                safe_call::safe_memcpy(&call_insn, reinterpret_cast<void *>(site), sizeof(call_insn)) &&
+                load_insn == 0xF9410908 && call_insn == 0xD63F0100)
+            {
+                logger::log_info("BOOT", "PFXVR early menu null-vcall guard: %s",
+                                 native_hooks::install_null_blr_x8_guard(site, "pfx_early_menu_vcall")
+                                     ? "installed" : "failed");
+            }
+
+        }
         // ── Step 9.5: Install built-in crash guards ─────────────────────────
         // Hooks known-crashy game functions with NO callbacks — just routes
         // them through dispatch_full()'s sigsetjmp safe-call guard.

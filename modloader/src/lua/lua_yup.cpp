@@ -124,6 +124,8 @@ namespace lua_yup
         bool resolved = false;
         int count = 0;
     } s_yup;
+    static bool s_resolution_attempted = false;
+    void resolve_symbols();
 
     // ═══ PendulumBallConstraint Capture — captures the PBC object from BallAttach/Detach ══
     // PBC layout (from Detach decompile):
@@ -223,8 +225,10 @@ namespace lua_yup
     // ═══ Safe Call Wrappers ═════════════════════════════════════════════════
 
     template <typename Fn, typename... Args>
-    static bool safe_yup_call(const char *name, Fn fn, Args... args)
+    static bool safe_yup_call(const char *name, Fn &fn, Args... args)
     {
+        if (!s_resolution_attempted)
+            resolve_symbols();
         if (!fn)
         {
             logger::log_warn("YUP", "%s: not resolved", name);
@@ -243,8 +247,10 @@ namespace lua_yup
     }
 
     template <typename Ret, typename Fn, typename... Args>
-    static Ret safe_yup_ret(const char *name, Ret def, Fn fn, Args... args)
+    static Ret safe_yup_ret(const char *name, Ret def, Fn &fn, Args... args)
     {
+        if (!s_resolution_attempted)
+            resolve_symbols();
         if (!fn)
         {
             logger::log_warn("YUP", "%s: not resolved", name);
@@ -266,6 +272,8 @@ namespace lua_yup
     // ═══ Get Singleton Helper ═══════════════════════════════════════════════
     static void *get_singleton(const char *caller)
     {
+        if (!s_resolution_attempted)
+            resolve_symbols();
         if (!s_yup.BallGetSingleton)
         {
             logger::log_warn("YUP", "%s: BallGetSingleton not resolved", caller);
@@ -282,15 +290,18 @@ namespace lua_yup
     // ═══ Resolve YUP Symbols ════════════════════════════════════════════════
     void resolve_symbols()
     {
-        if (!game_profile::is_pinball_fx())
+        if (s_resolution_attempted || !game_profile::is_pinball_fx())
             return;
+        s_resolution_attempted = true;
 
         logger::log_info("YUP", "Resolving YUP physics engine symbols...");
 
         int found = 0;
         auto try_resolve = [&](const char *name, auto &ptr)
         {
-            void *sym = symbols::resolve(name);
+            // These are optional native capabilities. Most Lua mods only use
+            // YUP.GetLibBase and never call the YUP physics/debug wrappers.
+            void *sym = symbols::resolve(name, false);
             if (sym)
             {
                 ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>(sym);
@@ -299,7 +310,7 @@ namespace lua_yup
             }
             else
             {
-                logger::log_warn("YUP", "  ✗ %s: NOT FOUND", name);
+                logger::log_info("YUP", "  %s: unavailable in this build", name);
             }
         };
 
@@ -359,15 +370,13 @@ namespace lua_yup
         }
 
         logger::log_info("YUP", "Registering YUP Lua API...");
-        resolve_symbols();
-
         sol::table yup = lua.create_named_table("YUP");
 
         // ── Info ────────────────────────────────────────────────────────────
         yup["IsAvailable"] = []() -> bool
-        { return s_yup.resolved; };
+        { resolve_symbols(); return s_yup.resolved; };
         yup["FunctionCount"] = []() -> int
-        { return s_yup.count; };
+        { resolve_symbols(); return s_yup.count; };
         yup["GameEngine"] = "YUP";
         yup["GameName"] = "Pinball FX VR";
 
@@ -994,6 +1003,7 @@ namespace lua_yup
 
         yup["ListFunctions"] = [&lua]() -> sol::table
         {
+            resolve_symbols();
             sol::table t = lua.create_table();
             struct E
             {
@@ -1083,7 +1093,7 @@ namespace lua_yup
             return "probes: singleton, speed, walk";
         };
 
-        logger::log_info("YUP", "YUP API registered — %d/14 functions, signal-safe", s_yup.count);
+        logger::log_info("YUP", "YUP API registered; native symbols resolve on first use");
     }
 
 } // namespace lua_yup

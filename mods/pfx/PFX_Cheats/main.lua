@@ -9,6 +9,8 @@
 --   3. Wrist-menu stub — hooks BP_WristMenu_C:Open to inject cheat entries
 -- ============================================================================
 local TAG = "PFX_Cheats"
+_G._PFX_CHEATS_GEN = (_G._PFX_CHEATS_GEN or 0) + 1
+local CHEATS_GEN = _G._PFX_CHEATS_GEN
 local VERBOSE = true
 local function V(...) if VERBOSE then Log(TAG .. " [V] " .. string.format(...)) end end
 Log(TAG .. ": Loading v1...")
@@ -848,39 +850,24 @@ local function probe_scale_targets()
     return table.concat(lines, " || ")
 end
 
--- PHYSICS ball size lives in the YUP ball_struct (radius float @ +0xB0), NOT the
--- ball_C actor — that's only the skin, which the game re-syncs every frame, so
--- SetActorScale3D "reverts instantly". We reach the ball_structs through FingerMode's
--- captured physics container (_G._FM_S): S+0x5C0 = holder array, holder+0xA8 =
--- ball_struct. Writing the radius there STICKS (the game reads it as authoritative).
-local BALL_ARR_OFF, BALL_CNT_OFF, HOLDER_BS = 0x5C0, 0x5C8, 0xA8
+-- The physics radius belongs to the YUP ball struct. Resolve it through Core's
+-- validated current-table array; the old private FingerMode pointer and 0x5C0
+-- array offset belonged to the previous APK and made Big Ball a visual-only toggle.
 local BALL_RADIUS_OFF, BASE_BALL_RADIUS = 0xB0, 0.0135
-local function bs_heap(p) return p and p > 0x7000000000 and p < 0x8000000000 end
--- Only the first *(S+0x5C8) slots are real balls; the rest hold garbage pointers that
--- still pass a heap range check — writing to them corrupts memory and crashes the
--- native physics. Bound to the count AND validate each ball_struct (finite position)
--- before touching its radius.
 local function apply_ball_radius(scale)
-    local S = _G._FM_S or 0            -- FingerMode captures this via its GetBall hook
-    if not bs_heap(S) then return 0 end
-    local arr = MemReadU64(S + BALL_ARR_OFF)
-    if not bs_heap(arr) then return 0 end
-    local count = MemReadU64(S + BALL_CNT_OFF) & 0xFFFFFFFF
-    if count == 0 or count > 8 then return 0 end
+    local core = rawget(_G, "PFXCore")
+    if not core or core.get_S() == 0 then return 0 end
     local n = 0
-    for i = 0, count - 1 do
-        local h = MemReadU64(arr + i * 8)
-        if bs_heap(h) then
-            local bs = MemReadU64(h + HOLDER_BS)
-            if bs_heap(bs) then
-                local x = MemReadFloat(bs)                     -- ball_struct pos.x
-                if x == x and x > -100 and x < 100 then        -- finite & sane => real ball
-                    pcall(function() MemWriteFloat(bs + BALL_RADIUS_OFF, BASE_BALL_RADIUS * scale) end)
-                    n = n + 1
-                end
-            end
+    core.each_ball(function(_, bs)
+        local x, y, z = core.ball_pos(bs)
+        local radius = core.ball_radius(bs)
+        if x and y and z and radius and x == x and y == y and z == z
+            and math.abs(x) < 100 and math.abs(y) < 100 and math.abs(z) < 100
+            and radius > 0.002 and radius < 0.2 then
+            core.set_ball_radius(bs, BASE_BALL_RADIUS * scale)
+            n = n + 1
         end
-    end
+    end)
     return n
 end
 
@@ -891,7 +878,11 @@ local function start_big_ball_loop()
     if big_ball_loop_on then return end
     big_ball_loop_on = true
     LoopAsync(400, function()
-        if cheats.big_ball then pcall(function() apply_ball_radius(BIG_BALL_SCALE) end) end
+        if _G._PFX_CHEATS_GEN ~= CHEATS_GEN or not cheats.big_ball then
+            big_ball_loop_on = false
+            return true
+        end
+        pcall(function() apply_ball_radius(BIG_BALL_SCALE) end)
         return false
     end)
 end
@@ -910,9 +901,14 @@ local function apply_big_ball()
     end
     local ok_count = 0
     for _, ball in ipairs(balls) do
-        if apply_actor_scale_with_collision(ball, target_scale) then
-            refresh_collision_components(ball, "StaticMeshComponent")
-            ok_count = ok_count + 1
+        -- ball_C is a visual skin. Its root is a SceneComponent, so forcing
+        -- PrimitiveComponent collision on every child (including Niagara FX)
+        -- was invalid and could recurse into the active FingerMode callback.
+        if is_live(ball) then
+            local ok = pcall(function()
+                ball:Call("SetActorScale3D", {X=target_scale,Y=target_scale,Z=target_scale})
+            end)
+            if ok then ok_count = ok_count + 1 end
         end
     end
 
@@ -940,6 +936,7 @@ local function apply_large_flippers()
         if is_live(f) then
             local applied_actor = false
             local actor_name = ""
+            local root_name = nil
             pcall(function() actor_name = tostring(f:GetName() or "") end)
 
             local actor_scale = { X = 1.0, Y = sx, Z = 1.0 }
@@ -953,7 +950,8 @@ local function apply_large_flippers()
             pcall(function()
                 local root = f:Call("K2_GetRootComponent")
                 if root then
-                    root:Call("SetRelativeScale3D", actor_scale)
+                    root_name = root:GetName()
+                    root:Set("RelativeScale3D", actor_scale)
                     root:Call("SetWorldScale3D", actor_scale)
                     root:Call("UpdateComponentToWorld")
                     root:Call("UpdateBounds")
@@ -987,17 +985,22 @@ local function apply_large_flippers()
                             end)
                         end
                         local base = flipper_mesh_scales_cache[key]
-                        if base then
+                        if base and n ~= root_name then
                             local mx, my, mz = base.X, base.Y, base.Z
                             pcall(function() mc:Set("RelativeScale3D", { X = mx, Y = my, Z = mz }) end)
                             pcall(function() mc:Call("UpdateComponentToWorld") end)
                             pcall(function() mc:Call("UpdateBounds") end)
                             pcall(function() mc:Call("MarkRenderTransformDirty") end)
                             pcall(function() mc:Call("MarkRenderStateDirty") end)
-                            applied_actor = true
                         end
                     end
                 end
+            end)
+
+            pcall(function()
+                local root = f:Call("K2_GetRootComponent")
+                local actual = root and root:Get("RelativeScale3D")
+                applied_actor = actual and math.abs(actual.Y - sx) < 0.02 or false
             end)
 
             if applied_actor then
@@ -1022,6 +1025,37 @@ local function schedule_large_flipper_reapply_burst()
     end
 end
 
+-- The table animation restores the mesh root to unit scale on its next tick.
+-- Hold only the four cached live roots at the requested scale; never perform a
+-- UObject scan in this loop. Table-start hooks refresh the cache separately.
+local flipper_hold_active = false
+local function start_flipper_hold()
+    if flipper_hold_active then return end
+    flipper_hold_active = true
+    LoopAsync(16, function()
+        if _G._PFX_CHEATS_GEN ~= CHEATS_GEN or not cheats.large_flippers then
+            flipper_hold_active = false
+            return true
+        end
+        local actors = flipper_actor_cache.actors
+        if not actors then return false end
+        for _, f in ipairs(actors) do
+            if is_live(f) then
+                pcall(function()
+                    local root = f:Call("K2_GetRootComponent")
+                    if root then
+                        local scale = root:Get("RelativeScale3D")
+                        if scale and math.abs(scale.Y - FLIPPER_SCALE_X) > 0.01 then
+                            root:Set("RelativeScale3D", {X=1.0,Y=FLIPPER_SCALE_X,Z=1.0})
+                        end
+                    end
+                end)
+            end
+        end
+        return false
+    end)
+end
+
 local function cheats_set_big_ball(enable)
     cheats.big_ball = not not enable
     if cheats.big_ball then start_big_ball_loop() end
@@ -1043,6 +1077,7 @@ local function cheats_set_large_flippers(enable)
     end
     local ok, msg = apply_large_flippers()
     if cheats.large_flippers then
+        start_flipper_hold()
         schedule_large_flipper_reapply_burst()
     end
     return cheats.large_flippers, (ok and msg) or ("pending: " .. tostring(msg))
@@ -1067,6 +1102,7 @@ local function set_flipper_length_x(val)
         cheats.large_flippers = false
     end
     local ok, msg = apply_large_flippers()
+    if cheats.large_flippers then start_flipper_hold() end
     return val, (ok and msg) or ("pending: " .. tostring(msg))
 end
 

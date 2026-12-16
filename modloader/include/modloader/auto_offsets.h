@@ -82,6 +82,7 @@ namespace auto_offsets
         // Diagnostics
         int total_discoveries;
         int failed_discoveries;
+        int pending_discoveries; // optional or not initialized at bootstrap
         std::vector<std::string> discovery_log;
     };
 

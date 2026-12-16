@@ -81,7 +81,14 @@ namespace sol { namespace detail {
 		if (is_stack_based_v<Reference> || L_ == nullptr)
 			return Reference(L_, lua_nil);
 		L_ = IsMainReference ? main_thread(L_, L_) : L_;
-		lua_getglobal(L_, default_handler_name());
+		// A mod may replace _G's metatable. lua_getglobal can then execute
+		// arbitrary __index code while constructing a protected callback;
+		// these constructors are noexcept and a Lua error terminates the game.
+		// Read sol2's own handler without invoking that metamethod.
+		lua_pushglobaltable(L_);
+		lua_pushlstring(L_, default_handler_name(), sizeof(default_handler_name()) - 1);
+		lua_rawget(L_, -2);
+		lua_remove(L_, -2);
 		auto pp = stack::pop_n(L_, 1);
 		return Reference(L_, -1);
 	}

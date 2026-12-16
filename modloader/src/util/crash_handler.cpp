@@ -14,6 +14,7 @@
 #include "modloader/memtrace.h"
 #include "modloader/safe_call.h"
 #include "modloader/logger.h"
+#include "modloader/lua_delayed_actions.h"
 #include "modloader/paths.h"
 #include "modloader/notification.h"
 #include <signal.h>
@@ -438,6 +439,10 @@ namespace crash_handler
                 fprintf(f, "Code: %s (%d)\n", signal_code_name(sig, info->si_code), info->si_code);
                 fprintf(f, "Fault address: %p\n", info->si_addr);
                 fprintf(f, "Crash origin: %s\n", is_modloader_crash ? "libmodloader.so (OUR CODE)" : "GAME / EXTERNAL (possibly triggered by our hooks)");
+                if (lua_delayed::active_handle)
+                    fprintf(f, "Active Lua callback: owner=%s handle=%llu\n",
+                            lua_delayed::active_owner,
+                            static_cast<unsigned long long>(lua_delayed::active_handle));
                 // Resolve crashing library via dladdr
                 if (uc)
                 {

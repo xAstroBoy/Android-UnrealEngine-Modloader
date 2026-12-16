@@ -4,6 +4,7 @@
 
 #include <string>
 #include <mutex>
+#include <cstddef>
 
 #define SOL_ALL_SAFETIES_ON 1
 #include <sol/sol.hpp>
@@ -26,6 +27,8 @@ namespace lua_engine
 
     // Check if initialized
     bool is_initialized();
+    // Bytes currently allocated by the Lua VM, including state creation.
+    size_t memory_bytes();
 
     // Shared recursive execution mutex for ALL C++ entrypoints into the Lua VM.
     // Recursive because Lua callbacks can legitimately re-enter via ProcessEvent.

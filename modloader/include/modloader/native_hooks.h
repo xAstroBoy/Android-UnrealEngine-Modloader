@@ -120,6 +120,18 @@ HookId install_safe_call_guard(void* addr, const char* name);
 // stub and continue the enclosing function; valid virtual calls are untouched.
 // The caller must validate the surrounding build-specific instructions.
 bool install_null_blr_x8_guard(uintptr_t site, const char* name);
+
+// At a verified scheduler BLR site, remove a queue entry whose virtual target
+// is null. The caller supplies a build-specific site signature; valid tasks
+// still take the original engine path.
+bool install_invalid_task_queue_cleanup(uintptr_t site, const char* name);
+
+// Reject a call before entering an engine function if its object argument has
+// an unreadable vtable or a missing required virtual slot. This avoids
+// recovering midway through destruction after the engine has changed state.
+HookId install_vtable_preflight_guard(void* function, unsigned object_arg,
+                                      const std::vector<uint32_t>& slots,
+                                      const char* name);
 // Cut villager ganados (em ids 6/7/8/0xA/0xB/0xD/0x33/0x37): they share em10.das
 // with id 9 but have no ArmEmCallProlog case, so EmInitFunc was left STALE and
 // cEmMgr::construct ran the previous enemy's init over ganado data => crash.

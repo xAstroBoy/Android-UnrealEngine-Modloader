@@ -240,22 +240,20 @@ namespace game_profile
         // FUObjectItem is 0x14 (20 bytes) — no padding, no RefCount in this build
         p.offsets.FUObjectItem_size = 0x14;
 
-        // ── Stable global offsets — CONFIRMED on new binary (Pinball FX New Dump, May 2026) ──
-        // Always applied regardless of disallow_hardcoded_fallbacks(). Used as Priority 4
-        // fallback after dlsym / ELF / pattern / auto-discovery all fail.
+        // ── Historical function RVAs (May 2026 dump; NOT current-build fallbacks) ──
+        // IDA comparison against the current libUnreal.so found that 40/41
+        // entries do not point to a function start. One historical YUP name
+        // even labels a singleton getter as PendulumBall_Detach. Dynamic-only
+        // resolution must never register this table as callable fallbacks.
         // Data globals (GNames, GUObjectArray, GEngine) are NOT here — they are runtime VAs
         // not derivable from file offsets; handled by auto_offsets::find_g*() scanners.
-        // Offsets verified via: aob-port old=pfx_old_offsets_confirmed_v2.txt new=Pinball FX New Dump
-        // ── Stable global offsets — CONFIRMED on new binary (Pinball FX New Dump, May 2026) ──
-        // Always applied regardless of disallow_hardcoded_fallbacks(). Used as Priority 4
-        // fallback after dlsym / ELF / pattern / auto-discovery all fail.
-        // Data globals (GNames, GUObjectArray, GEngine) are NOT here — they are runtime VAs
-        // not derivable from file offsets; handled by auto_offsets::find_g*() scanners.
+        // Retained for comparison with the historical dump. Runtime registration
+        // is disabled for PFX until each symbol is rediscovered and validated.
         //
         // NOTE: All offsets here are p_vaddr values (= file_offset + 0x1000 for RX segment).
         // The ELF PT_LOAD for the .text segment has p_vaddr = file_offset + 0x1000.
         // s_lib_base = dlpi_addr (min_p_vaddr=0), so runtime_VA = s_lib_base + p_vaddr.
-        // Patterns (higher priority) always override these; these are correctness fallbacks only.
+        // These RVAs are evidence only; they are not correctness fallbacks.
         p.stable_global_offsets = {
             // Core UE engine functions (p_vaddr = file_offset + 0x1000)
             {"ProcessEvent", 0x167E4DC},                   // file: 0x167D4DC (verified via old→new caller/callee port)

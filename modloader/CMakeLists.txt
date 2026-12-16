@@ -105,7 +105,11 @@ target_link_options(modloader PRIVATE
 
 # ── Post-build: create unstripped deployment copy ───────────────────────
 # Deployment artifacts must remain unstripped for diagnostics.
+find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_custom_command(TARGET modloader POST_BUILD
+    COMMAND "${Python3_EXECUTABLE}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/verify_native_thunks.py"
+        "$<TARGET_FILE:modloader>" "${CMAKE_NM}" "${CMAKE_OBJDUMP}"
     COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/deploy"
     COMMAND ${CMAKE_COMMAND} -E copy
         "$<TARGET_FILE:modloader>"

@@ -1263,10 +1263,9 @@ namespace lua_uobject
     }
 
     // ═══ ARM64 FText support ═════════════════════════════════════════════════
-    // FText layout (24 bytes):
+    // FText layout in this UE build (16 bytes):
     //   [0x00] ITextData*       — pointer to the text data object
     //   [0x08] FSharedRefCount* — reference controller
-    //   [0x10] uint32 Flags + padding
     //
     // FText::ToString() returns FString by value, which on ARM64 uses X8 sret
     // (FString has non-trivial destructor → indirect return per Itanium ABI).
@@ -1288,12 +1287,13 @@ namespace lua_uobject
     // ═══ FText → string via UKismetTextLibrary::Conv_TextToString (ProcessEvent) ═══
     // This avoids all ARM64 calling convention issues by going through UE4's
     // reflection/ProcessEvent system — exactly what UE4SS does.
-    static std::string ftext_to_string_via_kismet(const void *ftext_ptr)
+    static std::string ftext_to_string_via_kismet(const void *ftext_ptr, size_t source_size = 16)
     {
         // Cache the CDO, function, and param info on first call
         static ue::UObject *s_cdo = nullptr;
         static ue::UFunction *s_func = nullptr;
         static int32_t s_text_param_offset = -1;
+        static size_t s_text_param_size = 0;
         static int32_t s_ret_offset = -1;
         static uint16_t s_parms_size = 0;
         static bool s_init_failed = false;
@@ -1354,6 +1354,7 @@ namespace lua_uobject
                 if (pi.type == reflection::PropType::TextProperty && !(pi.flags & ue::CPF_ReturnParm))
                 {
                     s_text_param_offset = pi.offset;
+                    s_text_param_size = pi.element_size;
                 }
             }
             // Accept return value of type StrProperty OR TextProperty
@@ -1365,7 +1366,8 @@ namespace lua_uobject
             logger::log_info("FTEXT", "Conv_TextToString ready: parms=%d text@%d ret@%d",
                              s_parms_size, s_text_param_offset, s_ret_offset);
 
-            if (s_text_param_offset < 0 || s_ret_offset < 0 || s_parms_size == 0)
+            if (s_text_param_offset < 0 || s_ret_offset < 0 || s_parms_size == 0 ||
+                (s_text_param_size != 16 && s_text_param_size != 24))
             {
                 s_init_failed = true;
                 logger::log_warn("FTEXT", "Conv_TextToString: bad param layout");
@@ -1376,10 +1378,18 @@ namespace lua_uobject
         // Allocate and zero the params buffer
         std::vector<uint8_t> params_buf(s_parms_size, 0);
 
-        // Copy the 24-byte FText into the input param position
+        // Copy the reflected FText size. UE5 uses 16 bytes here; blindly
+        // copying 24 overwrites the next parameter and can crash UE.
         // We're just copying the raw bytes (pointers) — NOT incrementing refcount.
         // This is safe because ProcessEvent won't destroy the input (it's const FText&).
-        std::memcpy(params_buf.data() + s_text_param_offset, ftext_ptr, 24);
+        if (static_cast<size_t>(s_text_param_offset) + s_text_param_size > params_buf.size())
+            return "";
+        if (source_size != s_text_param_size)
+        {
+            logger::log_warn("FTEXT", "FText layout mismatch: source=%zu target=%zu", source_size, s_text_param_size);
+            return "";
+        }
+        std::memcpy(params_buf.data() + s_text_param_offset, ftext_ptr, s_text_param_size);
 
         // Safety: check the FText has a valid ITextData pointer before calling
         void *text_data_check = *reinterpret_cast<void *const *>(
@@ -1694,7 +1704,7 @@ namespace lua_uobject
         {
             // FText is 0x18 (24) bytes. Read via UKismetTextLibrary::Conv_TextToString.
             const void *ftext_ptr = base + prop.offset;
-            std::string utf8 = ftext_to_string_via_kismet(ftext_ptr);
+            std::string utf8 = ftext_to_string_via_kismet(ftext_ptr, prop.element_size);
             return sol::make_object(lua, utf8);
         }
 
@@ -2011,9 +2021,26 @@ namespace lua_uobject
     {
         if (!obj)
             return false;
-        // msync page probe — catches freed/dangling UObject pointers before write
-        if (!ue::is_mapped_ptr(obj))
+        // A mapped page is not proof that a UObject is still alive: GC can free
+        // the object while leaving its allocator page mapped. Check its current
+        // GUObjectArray slot before dereferencing reflected fields.
+        if (!is_live_in_guobjectarray(obj))
             return false;
+        // UObjectBase occupies the header through OuterPrivate. No reflected
+        // instance property may overlap the vtable, flags, index or class ptr.
+        // A bad reconstructed offset used to write there can corrupt a later
+        // engine virtual call rather than failing at the write itself.
+        const int32_t kObjectHeaderEnd = ue::uobj::OUTER_PRIVATE + sizeof(void *);
+        const int32_t class_size = ue::ustruct_get_properties_size(
+            reinterpret_cast<const ue::UStruct *>(ue::uobj_get_class(obj)));
+        if (prop.offset < kObjectHeaderEnd || prop.element_size <= 0 ||
+            class_size < kObjectHeaderEnd || prop.offset > class_size ||
+            prop.element_size > class_size - prop.offset)
+        {
+            logger::log_warn("UOBJ", "Rejected out-of-bounds property write '%s' offset=%d size=%d class_size=%d",
+                             prop.name.c_str(), prop.offset, prop.element_size, class_size);
+            return false;
+        }
         // Probe target offset page too
         const uint8_t *target = reinterpret_cast<const uint8_t *>(obj) + prop.offset;
         if (!ue::is_mapped_ptr(target))
@@ -2461,6 +2488,9 @@ namespace lua_uobject
 
         // Track FString allocations to clean up after ProcessEvent
         std::vector<char16_t *> fstring_allocs;
+        // Keep input TArray<UObject*> storage alive until ProcessEvent returns.
+        // The TArray header in params_buf only borrows these buffers.
+        std::vector<std::vector<ue::UObject *>> object_array_params;
         // Track FText param offsets to destroy after ProcessEvent
         std::vector<uint8_t *> ftext_params;
 
@@ -2632,6 +2662,56 @@ namespace lua_uobject
                     *reinterpret_cast<int32_t *>(param_ptr) = val;
                 break;
             }
+            case reflection::PropType::ArrayProperty:
+            {
+                if (!pi.raw || !ue::is_valid_ptr(pi.raw))
+                    return sol::nil;
+                auto *inner = ue::read_field<ue::FProperty *>(pi.raw, ue::fprop::ARRAY_INNER_OFF());
+                if (!inner || !ue::is_mapped_ptr(inner) ||
+                    reflection::classify_property(reinterpret_cast<const ue::FField *>(inner)) !=
+                        reflection::PropType::ObjectProperty ||
+                    ue::fprop_get_element_size(inner) != sizeof(ue::UObject *))
+                {
+                    logger::log_warn("CALL", "Unsupported input array '%s' in %s::%s",
+                                     pi.name.c_str(), class_name.c_str(), func_name.c_str());
+                    return sol::nil;
+                }
+                std::vector<ue::UObject *> values;
+                if (arg.get_type() == sol::type::table)
+                {
+                    auto table = arg.as<sol::table>();
+                    const size_t count = table.size();
+                    if (count > 4096) return sol::nil;
+                    values.reserve(count);
+                    for (size_t i = 1; i <= count; ++i)
+                    {
+                        sol::object element = table.get<sol::object>(i);
+                        if (!element.is<LuaUObject>()) return sol::nil;
+                        auto *element_ptr = element.as<LuaUObject &>().ptr;
+                        if (!element_ptr || !ue::is_valid_ptr(element_ptr)) return sol::nil;
+                        values.push_back(element_ptr);
+                    }
+                }
+                else if (arg.is<lua_tarray::LuaTArray>())
+                {
+                    const auto &source = arg.as<const lua_tarray::LuaTArray &>();
+                    if (!source.is_valid() || source.element_size != sizeof(ue::UObject *) ||
+                        source.num() < 0 || source.num() > 4096) return sol::nil;
+                    auto *data = static_cast<ue::UObject *const *>(source.data());
+                    if (source.num() && !data) return sol::nil;
+                    values.assign(data, data + source.num());
+                    for (auto *element_ptr : values)
+                        if (!element_ptr || !ue::is_valid_ptr(element_ptr)) return sol::nil;
+                }
+                else if (arg.get_type() != sol::type::nil)
+                    return sol::nil;
+                object_array_params.push_back(std::move(values));
+                auto &owned = object_array_params.back();
+                *reinterpret_cast<ue::UObject ***>(param_ptr) = owned.empty() ? nullptr : owned.data();
+                *reinterpret_cast<int32_t *>(param_ptr + 8) = static_cast<int32_t>(owned.size());
+                *reinterpret_cast<int32_t *>(param_ptr + 12) = static_cast<int32_t>(owned.size());
+                break;
+            }
             case reflection::PropType::ObjectProperty:
             case reflection::PropType::ClassProperty:
             {
@@ -2663,9 +2743,34 @@ namespace lua_uobject
                     ue::UStruct *inner_struct = nullptr;
                     if (pi.raw && ue::is_valid_ptr(pi.raw))
                     {
-                        ue::UStruct *candidate = ue::read_field<ue::UStruct *>(pi.raw, ue::fprop::STRUCT_INNER_STRUCT_OFF());
-                        if (candidate && ue::is_mapped_ptr(candidate))
+                        // FStructProperty::Struct moves between engine versions.
+                        // A mapped pointer alone is insufficient: it may point to
+                        // unrelated metadata and have a nonsense PropertiesSize.
+                        auto valid_inner = [&](ue::UStruct *candidate) -> bool {
+                            if (!candidate || !ue::is_mapped_ptr(candidate) ||
+                                !ue::is_valid_uobject(reinterpret_cast<ue::UObject *>(candidate)))
+                                return false;
+                            int32_t sz = ue::read_field<int32_t>(candidate,
+                                engine_versions::ustruct_layout::PROPERTIES_SIZE);
+                            return sz > 0 && sz <= pi.element_size;
+                        };
+                        uint32_t inner_off = ue::fprop::STRUCT_INNER_STRUCT_OFF();
+                        ue::UStruct *candidate = ue::read_field<ue::UStruct *>(pi.raw, inner_off);
+                        if (valid_inner(candidate))
                             inner_struct = candidate;
+                        if (!inner_struct)
+                        {
+                            for (uint32_t off = 0x68; off <= 0xA0; off += 8)
+                            {
+                                if (off == inner_off) continue;
+                                candidate = ue::read_field<ue::UStruct *>(pi.raw, off);
+                                if (!valid_inner(candidate)) continue;
+                                inner_struct = candidate;
+                                logger::log_warn("CALL", "StructProperty '%s': inner UStruct at +0x%x (configured +0x%x)",
+                                    pi.name.c_str(), off, inner_off);
+                                break;
+                            }
+                        }
                     }
                     if (inner_struct)
                     {
@@ -2675,7 +2780,10 @@ namespace lua_uobject
                         ue::FField *child_props = ue::read_field<ue::FField *>(
                             inner_struct, engine_versions::ustruct_layout::CHILD_PROPERTIES);
 
-                        bool size_ok = (props_size == static_cast<int32_t>(pi.element_size));
+                        // UStruct::PropertiesSize excludes trailing alignment padding in
+                        // some builds; the UFunction parameter slot can be larger.
+                        bool size_ok = (props_size > 0 &&
+                            props_size <= static_cast<int32_t>(pi.element_size));
                         bool chain_ok = (!child_props || ue::is_mapped_ptr(child_props));
 
                         // Deeper chain head validation: first FField's ClassPrivate must be mapped
@@ -2708,11 +2816,21 @@ namespace lua_uobject
                         {
                             auto own_props = reflection::walk_properties(inner_struct, false);
                             sol::table tbl = arg.as<sol::table>();
+                            bool fields_ok = true;
                             for (const auto &fp : own_props)
                             {
                                 sol::optional<sol::object> val = tbl[fp.name];
                                 if (val && val->valid() && val->get_type() != sol::type::lua_nil)
                                 {
+                                    if (fp.offset < 0 || fp.element_size <= 0 ||
+                                        fp.offset > pi.element_size ||
+                                        fp.element_size > pi.element_size - fp.offset)
+                                    {
+                                        fields_ok = false;
+                                        logger::log_error("CALL", "StructProperty '%s': field '%s' outside parameter slot (%d+%d > %d)",
+                                            pi.name.c_str(), fp.name.c_str(), fp.offset, fp.element_size, pi.element_size);
+                                        break;
+                                    }
                                     // TArray fields in struct params: copying a live TArray.Data
                                     // pointer causes UE's frame destructor to free game memory.
                                     if (fp.type == reflection::PropType::ArrayProperty)
@@ -2720,15 +2838,22 @@ namespace lua_uobject
                                     lua_ustruct::write_field(param_ptr, fp, *val);
                                 }
                             }
+                            if (!fields_ok)
+                                return sol::nil;
                         }
                         else
                         {
                             logger::log_warn("CALL",
-                                "StructProperty '%s': skipped (size_ok=%d chain_ok=%d) — param left zeroed",
-                                pi.name.c_str(), (int)size_ok, (int)chain_ok);
+                                "StructProperty '%s': rejected (PropertiesSize=%d slot=%d chain_ok=%d)",
+                                pi.name.c_str(), props_size, pi.element_size, (int)chain_ok);
+                            return sol::nil;
                         }
                     }
+                    else
+                        return sol::nil;
                 }
+                else
+                    return sol::nil;
 
                 // NOTE: TArray deep-copy removed — using malloc() for copies that
                 // UE's frame destructor frees via FMemory::Free() causes heap corruption
@@ -3139,7 +3264,7 @@ namespace lua_uobject
             case reflection::PropType::TextProperty:
             {
                 // Read FText return value via UKismetTextLibrary::Conv_TextToString
-                std::string utf8 = ftext_to_string_via_kismet(ret_ptr);
+                std::string utf8 = ftext_to_string_via_kismet(ret_ptr, rf->return_prop->element_size);
                 return sol::make_object(lua, utf8);
             }
             case reflection::PropType::StructProperty:
@@ -3505,13 +3630,42 @@ namespace lua_uobject
                     ue::UStruct *inner_struct = nullptr;
                     if (pi.raw && ue::is_valid_ptr(pi.raw))
                     {
-                        ue::UStruct *candidate = ue::read_field<ue::UStruct *>(pi.raw, ue::fprop::STRUCT_INNER_STRUCT_OFF());
-                        if (candidate && ue::is_mapped_ptr(candidate))
-                            inner_struct = candidate;
+                        for (uint32_t off = 0x68; off <= 0xA0; off += 8)
+                        {
+                            ue::UStruct *candidate = ue::read_field<ue::UStruct *>(pi.raw, off);
+                            if (!candidate || !ue::is_mapped_ptr(candidate) ||
+                                !ue::is_valid_uobject(reinterpret_cast<ue::UObject *>(candidate)))
+                                continue;
+                            int32_t sz = ue::read_field<int32_t>(candidate,
+                                engine_versions::ustruct_layout::PROPERTIES_SIZE);
+                            if (sz > 0 && sz <= pi.element_size)
+                            {
+                                inner_struct = candidate;
+                                break;
+                            }
+                        }
                     }
-                    if (inner_struct)
-                        lua_ustruct::fill_from_table(param_ptr, inner_struct, arg.as<sol::table>());
+                    if (!inner_struct)
+                    {
+                        logger::log_warn("CALLBG", "StructProperty '%s': no valid inner UStruct", pi.name.c_str());
+                        return false;
+                    }
+                    sol::table tbl = arg.as<sol::table>();
+                    for (const auto &fp : reflection::walk_properties(inner_struct, false))
+                    {
+                        sol::optional<sol::object> val = tbl[fp.name];
+                        if (!val || !val->valid() || val->get_type() == sol::type::lua_nil)
+                            continue;
+                        if (fp.offset < 0 || fp.element_size <= 0 ||
+                            fp.offset > pi.element_size || fp.element_size > pi.element_size - fp.offset)
+                            return false;
+                        if (fp.type == reflection::PropType::ArrayProperty)
+                            continue;
+                        lua_ustruct::write_field(param_ptr, fp, *val);
+                    }
                 }
+                else
+                    return false;
                 break;
             }
             case reflection::PropType::SoftObjectProperty:

@@ -23,6 +23,7 @@
 #include "modloader/safe_call.h"
 #include <dobby.h>
 #include <dlfcn.h>
+#include <link.h>
 #include <cmath>
 #include <unordered_map>
 #include <mutex>
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <setjmp.h>
 #include <exception>
+#include <memory>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -51,6 +53,9 @@ thread_local sigjmp_buf g_hook_recovery_jmp;
 // a caller-owned string that outlives the guarded call. Read by the signal
 // handler when filing a recovered crash.
 thread_local const char* g_hook_ctx_name = nullptr;
+thread_local volatile uintptr_t g_hook_fault_pc = 0;
+thread_local volatile uintptr_t g_hook_fault_lr = 0;
+thread_local volatile uintptr_t g_hook_fault_addr = 0;
 
 // ═══════════════════════════════════════════════════════════════════════
 // HOOK INSTALLATION CRASH RECOVERY
@@ -70,6 +75,76 @@ void null_blr_x8_stub() {}
 std::atomic<uint64_t> null_blr_x8_hits{0};
 std::mutex null_blr_x8_mutex;
 std::unordered_map<uintptr_t, bool> null_blr_x8_sites;
+std::atomic<uint32_t> invalid_task_removals{0};
+std::atomic<uint32_t> invalid_task_shapes{0};
+std::atomic<uint32_t> invalid_task_targets{0};
+uintptr_t task_engine_text_begin = 0;
+uintptr_t task_engine_text_end = 0;
+
+int find_engine_text(dl_phdr_info* info, size_t, void*) {
+    if (!info->dlpi_name || !strstr(info->dlpi_name, "libUnreal.so")) return 0;
+    for (ElfW(Half) i = 0; i < info->dlpi_phnum; ++i) {
+        const auto& ph = info->dlpi_phdr[i];
+        if (ph.p_type != PT_LOAD || !(ph.p_flags & PF_X)) continue;
+        const uintptr_t begin = info->dlpi_addr + ph.p_vaddr;
+        const uintptr_t end = begin + ph.p_memsz;
+        if (!task_engine_text_begin || begin < task_engine_text_begin)
+            task_engine_text_begin = begin;
+        if (end > task_engine_text_end) task_engine_text_end = end;
+    }
+    return 1;
+}
+
+void invalid_task_queue_callback(void*, DobbyRegisterContext* ctx) {
+    const uintptr_t target = ARCH_DREG(ctx, 8);
+    if (target && (!task_engine_text_begin ||
+        (target >= task_engine_text_begin && target < task_engine_text_end && !(target & 3))))
+        return;
+    // This callback is installed only at the verified PFXVR scheduler site:
+    // x24 = queue header, w20 = index, x23 = current task; header+208 is
+    // the TArray data pointer and header+0 is its live count. The engine's
+    // own completed-task path removes an entry by swapping in the last one.
+    const uintptr_t header = ARCH_DREG(ctx, 24);
+    const uint32_t index = static_cast<uint32_t>(ARCH_DREG(ctx, 20));
+    const uintptr_t task = ARCH_DREG(ctx, 23);
+    int32_t count = 0;
+    uintptr_t data = 0;
+    uintptr_t current = 0;
+    uintptr_t last = 0;
+    bool valid = header && task &&
+        safe_call::safe_memcpy(&count, reinterpret_cast<void*>(header), sizeof(count)) &&
+        count > 0 && count <= 65536 && index < static_cast<uint32_t>(count) &&
+        safe_call::safe_memcpy(&data, reinterpret_cast<void*>(header + 208), sizeof(data)) &&
+        data &&
+        safe_call::safe_memcpy(&current, reinterpret_cast<void*>(data + index * 8), sizeof(current)) &&
+        current == task &&
+        safe_call::safe_memcpy(&last, reinterpret_cast<void*>(data + (count - 1) * 8), sizeof(last));
+    if (valid) {
+        // This queue is owned by the GameThread at the instrumented call site.
+        // Remove the stale entry and revisit the swapped one on the next loop.
+        std::memcpy(reinterpret_cast<void*>(data + index * 8), &last, sizeof(last));
+        --count;
+        std::memcpy(reinterpret_cast<void*>(header), &count, sizeof(count));
+        ARCH_DREG(ctx, 20) = static_cast<uint32_t>(index - 1);
+        const uint32_t n = invalid_task_removals.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || n % 100 == 0)
+            logger::log_warn("NHOOK", "Removed stale task %p from scheduler queue (hit %u)",
+                             reinterpret_cast<void*>(task), n);
+    } else {
+        const uint32_t n = invalid_task_shapes.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || n % 100 == 0)
+            logger::log_warn("NHOOK", "Invalid task queue shape at %p; cannot remove task %p (hit %u)",
+                             reinterpret_cast<void*>(header), reinterpret_cast<void*>(task), n);
+    }
+    if (target) {
+        const uint32_t n = invalid_task_targets.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (n <= 4 || n % 100 == 0)
+            logger::log_warn("NHOOK", "Rejected task vcall target %p outside Unreal text (hit %u)",
+                             reinterpret_cast<void*>(target), n);
+    }
+    ARCH_DREG(ctx, 0) = 0; // predicate false: skip virtual finalizer
+    ARCH_DREG(ctx, 8) = reinterpret_cast<uintptr_t>(&null_blr_x8_stub);
+}
 
 void null_blr_x8_callback(void*, DobbyRegisterContext* ctx) {
     if (ARCH_DREG(ctx, 8) != 0) return;
@@ -87,7 +162,11 @@ void null_blr_x8_callback(void*, DobbyRegisterContext* ctx) {
 
 bool install_null_blr_x8_guard(uintptr_t site, const char* name) {
 #if defined(__aarch64__)
-    if (!site || (site & 3) || !safe_call::probe_read(reinterpret_cast<void*>(site), 4))
+    if (!site || (site & 3))
+        return false;
+    std::lock_guard<std::mutex> lock(null_blr_x8_mutex);
+    if (null_blr_x8_sites.count(site)) return true;
+    if (!safe_call::probe_read(reinterpret_cast<void*>(site), 4))
         return false;
     uint32_t insn = 0;
     std::memcpy(&insn, reinterpret_cast<void*>(site), sizeof(insn));
@@ -96,13 +175,32 @@ bool install_null_blr_x8_guard(uintptr_t site, const char* name) {
                          name ? name : "?", reinterpret_cast<void*>(site), insn);
         return false;
     }
-    std::lock_guard<std::mutex> lock(null_blr_x8_mutex);
-    if (null_blr_x8_sites.count(site)) return true;
     if (DobbyInstrument(reinterpret_cast<void*>(site), null_blr_x8_callback) != RT_SUCCESS)
         return false;
     null_blr_x8_sites.emplace(site, true);
     logger::log_info("NBLR", "%s: guarded BLR X8 at %p", name ? name : "null-vcall",
                      reinterpret_cast<void*>(site));
+    return true;
+#else
+    (void)site; (void)name;
+    return false;
+#endif
+}
+
+bool install_invalid_task_queue_cleanup(uintptr_t site, const char* name) {
+#if defined(__aarch64__)
+    uint32_t insn = 0;
+    if (!site || (site & 3) ||
+        !safe_call::safe_memcpy(&insn, reinterpret_cast<void*>(site), sizeof(insn)) ||
+        insn != 0xD63F0100)
+        return false;
+    dl_iterate_phdr(find_engine_text, nullptr);
+    if (!task_engine_text_begin || task_engine_text_end <= task_engine_text_begin)
+        return false;
+    if (DobbyInstrument(reinterpret_cast<void*>(site), invalid_task_queue_callback) != RT_SUCCESS)
+        return false;
+    logger::log_info("NHOOK", "%s: scheduler queue cleanup installed at %p",
+                     name ? name : "invalid-task", reinterpret_cast<void*>(site));
     return true;
 #else
     (void)site; (void)name;
@@ -132,14 +230,14 @@ struct HookRecord {
     std::string     name;
     void*           address;
     void*           original;      // trampoline to original function
-    // The callback CHAIN is published as an IMMUTABLE snapshot behind an
-    // atomic pointer, so the game-thread thunk iterates it lock-free while
-    // registration (rare) swaps in a freshly-built snapshot. The previous
-    // snapshot is intentionally leaked on swap — a reader may still be
-    // iterating it and reloads are rare, so leaking a small vector beats a
-    // use-after-free. (RCU-style: publish-new, never-free-old.)
+    // Callback chains are immutable snapshots. Readers pin the record for
+    // the entire dispatch; replaced chains are reclaimed once the last
+    // reader leaves. This keeps hot reloads from growing the native heap.
     std::atomic<HookChain*> chain{nullptr};
     std::mutex      chain_edit_mutex;   // serializes snapshot rebuilds
+    std::atomic<uint32_t> chain_readers{0};
+    std::atomic<bool> retired_pending{false};
+    std::vector<HookChain*> retired_chains;
     std::atomic<uint64_t> call_count;
     // ── Crash-guard circuit breaker ──────────────────────────────────────
     // A safe-call guard recovers a faulting original via siglongjmp. That is
@@ -154,12 +252,33 @@ struct HookRecord {
     // frame rate, and nothing faults again.
     std::atomic<uint32_t> fault_count{0};
     std::atomic<bool>     tripped{false};
-    ~HookRecord() { delete chain.load(); }
+    ~HookRecord() {
+        delete chain.load();
+        for (HookChain* old : retired_chains) delete old;
+    }
 };
 
 static std::unordered_map<HookId, HookRecord*> s_hooks;
 static std::unordered_map<void*, HookRecord*> s_addr_to_hook;
 static std::mutex s_mutex;
+
+static void reclaim_chains_locked(HookRecord* rec) {
+    if (rec->chain_readers.load() != 0) return;
+    for (HookChain* old : rec->retired_chains) delete old;
+    rec->retired_chains.clear();
+    rec->retired_pending.store(false);
+}
+
+struct ChainReadPin {
+    HookRecord* rec;
+    explicit ChainReadPin(HookRecord* r) : rec(r) { rec->chain_readers.fetch_add(1); }
+    ~ChainReadPin() {
+        if (rec->chain_readers.fetch_sub(1) == 1 && rec->retired_pending.load()) {
+            std::lock_guard<std::mutex> lk(rec->chain_edit_mutex);
+            reclaim_chains_locked(rec);
+        }
+    }
+};
 
 // Add-or-replace one registrant's entry by key, publishing a fresh immutable
 // snapshot. Same key => replace (hot-reload); new key => append (coexist).
@@ -173,7 +292,12 @@ static void chain_upsert(HookRecord* rec, const std::string& key,
         if (e.key == key) { e.pre = std::move(pre); e.post = std::move(post); replaced = true; break; }
     }
     if (!replaced) next->push_back(HookEntry{ key, std::move(pre), std::move(post) });
-    rec->chain.store(next);   // publish; old snapshot leaked on purpose
+    rec->chain.store(next);
+    if (cur) {
+        rec->retired_chains.push_back(cur);
+        rec->retired_pending.store(true);
+    }
+    reclaim_chains_locked(rec);
 }
 
 // Remove one registrant's entry by key. Returns true if found+removed.
@@ -181,6 +305,11 @@ static bool chain_remove(HookRecord* rec, const std::string& key) {
     std::lock_guard<std::mutex> lk(rec->chain_edit_mutex);
     HookChain* cur = rec->chain.load();
     if (!cur) return false;
+    bool present = false;
+    for (const auto& e : *cur) {
+        if (e.key == key) { present = true; break; }
+    }
+    if (!present) return false;
     HookChain* next = new HookChain();
     next->reserve(cur->size());
     bool removed = false;
@@ -188,7 +317,10 @@ static bool chain_remove(HookRecord* rec, const std::string& key) {
         if (e.key == key) { removed = true; continue; }
         next->push_back(e);
     }
-    rec->chain.store(next);   // publish; old snapshot leaked on purpose
+    rec->chain.store(next);
+    rec->retired_chains.push_back(cur);
+    rec->retired_pending.store(true);
+    reclaim_chains_locked(rec);
     return removed;
 }
 
@@ -212,17 +344,16 @@ static bool chain_remove(HookRecord* rec, const std::string& key) {
 // We use thread-local storage so hooks are safe across threads.
 
 constexpr int MAX_HOOKS = 256;
-constexpr int MAX_THUNK_SLOTS = 64;
 static HookRecord* s_thunk_table[MAX_HOOKS] = {};
 static int s_thunk_count = 0;
 
-// Per-thread float register save area — one set of 8 doubles per slot
-// We only need one active at a time per thread since hooks don't recurse
-// into the same slot. We use a single flat area and the slot index.
+// Per-invocation float register snapshot on the thunk's stack.
 struct FloatSaveArea {
     double d[8]; // D0-D7 at entry
 };
-static thread_local FloatSaveArea s_float_save[MAX_THUNK_SLOTS];
+// Each invocation owns its register snapshot on the thunk's stack. A shared
+// TLS slot required __emutls_get_address before capturing D0-D7 (which is a
+// call and clobbers them), and recursive calls to the same hook overwrote it.
 
 // A hook callback runs UNTRUSTED code (Lua VM, mod C++, mislinked trampolines).
 // If a callback violates the AArch64 ABI and fails to preserve a callee-saved
@@ -245,13 +376,14 @@ static thread_local FloatSaveArea s_float_save[MAX_THUNK_SLOTS];
 // result (in r0:r1). Factored into one place so the two call sites (off-thread
 // and on-thread) share a single architecture switch.
 static inline void call_original_with_regs(void *orig, const uint64_t *x_args,
-                                           FloatSaveArea &fsa,
+                                           FloatSaveArea &fsa, uint64_t entry_x8,
+                                           const uint64_t* entry_stack_args,
                                            uint64_t &ret_x0, double &ret_d0) {
 #if defined(__arm__)
     // Android armeabi-v7a is softfp: args (incl. floats) are already in r0-r3,
     // so a plain typed call restores them; a double/float return comes back in
     // r0:r1 and is already carried by ret_x0.
-    (void)fsa;
+    (void)fsa; (void)entry_x8; (void)entry_stack_args;
     using orig4_t = uint64_t (*)(uint32_t, uint32_t, uint32_t, uint32_t);
     ret_x0 = reinterpret_cast<orig4_t>(orig)(
         (uint32_t)x_args[0], (uint32_t)x_args[1],
@@ -259,6 +391,33 @@ static inline void call_original_with_regs(void *orig, const uint64_t *x_args,
     ret_d0 = 0.0;
 #else
     __asm__ volatile (
+        // Some hooked engine functions and third-party trampolines violate
+        // AAPCS64 and clobber callee-saved registers. Keep the caller's state
+        // on our own stack across BLR; otherwise an input such as rd_addr may
+        // be held in x25 and become a bogus write destination on return.
+        "sub sp, sp, #224           \n"
+        "stp x19, x20, [sp, #128] \n"
+        "stp x21, x22, [sp, #144] \n"
+        "stp x23, x24, [sp, #160] \n"
+        "stp x25, x26, [sp, #176] \n"
+        "stp x27, x28, [sp, #192] \n"
+        "stp x29, x30, [sp, #208] \n"
+        "ldp x9, x10, [%[stack_args], #0]   \n"
+        "stp x9, x10, [sp, #0]     \n"
+        "ldp x9, x10, [%[stack_args], #16]  \n"
+        "stp x9, x10, [sp, #16]    \n"
+        "ldp x9, x10, [%[stack_args], #32]  \n"
+        "stp x9, x10, [sp, #32]    \n"
+        "ldp x9, x10, [%[stack_args], #48]  \n"
+        "stp x9, x10, [sp, #48]    \n"
+        "ldp x9, x10, [%[stack_args], #64]  \n"
+        "stp x9, x10, [sp, #64]    \n"
+        "ldp x9, x10, [%[stack_args], #80]  \n"
+        "stp x9, x10, [sp, #80]    \n"
+        "ldp x9, x10, [%[stack_args], #96]  \n"
+        "stp x9, x10, [sp, #96]    \n"
+        "ldp x9, x10, [%[stack_args], #112] \n"
+        "stp x9, x10, [sp, #112]   \n"
         "ldp d0, d1, [%[fsa], #0]   \n"
         "ldp d2, d3, [%[fsa], #16]  \n"
         "ldp d4, d5, [%[fsa], #32]  \n"
@@ -267,12 +426,22 @@ static inline void call_original_with_regs(void *orig, const uint64_t *x_args,
         "ldp x2, x3, [%[xa], #16]   \n"
         "ldp x4, x5, [%[xa], #32]   \n"
         "ldp x6, x7, [%[xa], #48]   \n"
+        "mov x8, %[entry_x8]       \n"
         "blr %[fn]                  \n"
+        "ldp x19, x20, [sp, #128] \n"
+        "ldp x21, x22, [sp, #144] \n"
+        "ldp x23, x24, [sp, #160] \n"
+        "ldp x25, x26, [sp, #176] \n"
+        "ldp x27, x28, [sp, #192] \n"
+        "ldp x29, x30, [sp, #208] \n"
+        "add sp, sp, #224           \n"
         "mov %[rx], x0              \n"
         "str d0, [%[rd_addr]]        \n"
         : [rx] "=r" (ret_x0)
         : [fsa]     "r" (&fsa),
           [xa]      "r" (x_args),
+          [entry_x8] "r" (entry_x8),
+          [stack_args] "r" (entry_stack_args),
           [fn]      "r" (orig),
           [rd_addr] "r" (&ret_d0)
         : "x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
@@ -288,14 +457,18 @@ static inline void call_original_with_regs(void *orig, const uint64_t *x_args,
 
 // ── C++ dispatch function called from assembly thunks ───────────────────
 // This receives the slot index and ALL 8 X-registers.
-// D0-D7 have already been saved to s_float_save[slot] by the asm thunk.
+// D0-D7 have already been saved to the thunk's stack by the asm thunk.
 // Returns: X0 return value in the uint64_t return.
-//          D0 return value is written to s_float_save[slot].d[0].
+//          D0 return value is written to the invocation's float snapshot.
 extern "C" uint64_t dispatch_full(int slot,
                                    uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
-                                   uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7) {
+                                   uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7,
+                                   FloatSaveArea* float_save, uint64_t entry_x8,
+                                   const uint64_t* entry_stack_args) {
     HookRecord* rec = s_thunk_table[slot];
     if (!rec) return 0;
+    ChainReadPin chain_pin(rec);
+    FloatSaveArea& fsa = *float_save;
 
     rec->call_count.fetch_add(1, std::memory_order_relaxed);
 
@@ -313,8 +486,6 @@ extern "C" uint64_t dispatch_full(int slot,
     if (!on_game_thread && has_lua_callbacks) {
         // Off-thread call with Lua callbacks — skip callbacks, call original
         // with sigsetjmp guard only (still protects against crashes).
-        FloatSaveArea& fsa = s_float_save[slot];
-        for (int i = 0; i < 8; i++) fsa.d[i] = fsa.d[i]; // preserve floats
 
         // Nesting-safe guard (see the on-game-thread path below for rationale).
         const int saved_in_call = g_in_hook_original_call;
@@ -334,6 +505,11 @@ extern "C" uint64_t dispatch_full(int slot,
             // Still count it: an original that faults forever must trip the breaker
             // here too, or we pay a signal per call for the rest of the session.
             uint32_t n = rec->fault_count.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (n <= kGuardLogLimit)
+                logger::log_error("NHOOK", "Off-thread original '%s' fault: pc=%p lr=%p addr=%p",
+                    rec->name.c_str(), reinterpret_cast<void*>((uintptr_t)g_hook_fault_pc),
+                    reinterpret_cast<void*>((uintptr_t)g_hook_fault_lr),
+                    reinterpret_cast<void*>((uintptr_t)g_hook_fault_addr));
             if (n >= kGuardTripLimit && !rec->tripped.exchange(true, std::memory_order_relaxed)) {
                 logger::log_warn("NHOOK",
                     "'%s' faulted %u times off-thread — CIRCUIT BREAKER TRIPPED "
@@ -355,7 +531,7 @@ extern "C" uint64_t dispatch_full(int slot,
         double ret_d0 = 0.0;
         uint64_t x_args[8] = {x0, x1, x2, x3, x4, x5, x6, x7};
 
-        call_original_with_regs(orig, x_args, fsa, ret_x0, ret_d0);
+        call_original_with_regs(orig, x_args, fsa, entry_x8, entry_stack_args, ret_x0, ret_d0);
 
         __builtin_memcpy(&g_hook_recovery_jmp, &saved_jmp, sizeof(sigjmp_buf));
         g_in_hook_original_call = saved_in_call;
@@ -369,17 +545,7 @@ extern "C" uint64_t dispatch_full(int slot,
     ctx.x[0] = x0; ctx.x[1] = x1; ctx.x[2] = x2; ctx.x[3] = x3;
     ctx.x[4] = x4; ctx.x[5] = x5; ctx.x[6] = x6; ctx.x[7] = x7;
 
-    // Keep the slot on the STACK across the callbacks. A hook callback that
-    // violates the AArch64 ABI (doesn't preserve a callee-saved register — seen
-    // with a mislinked Lua/native trampoline that left the enemy index 0x6e in
-    // x25) would otherwise smash the register holding &fsa, and the return-value
-    // writeback below (`str d0,[x25]`) would store to that garbage address →
-    // SIGSEGV. Reloading `safe_slot` (volatile → from the stack) forces the
-    // writeback to recompute the save-area address instead of trusting a register.
-    volatile int safe_slot = slot;
-
     // Read float registers from the save area (written by asm thunk)
-    FloatSaveArea& fsa = s_float_save[slot];
     for (int i = 0; i < 8; i++) ctx.d[i] = fsa.d[i];
 
     ctx.original = rec->original;
@@ -459,9 +625,11 @@ extern "C" uint64_t dispatch_full(int slot,
             // a file write per frame, which was itself a large part of the lag.
             if (n <= kGuardLogLimit) {
                 logger::log_error("NHOOK",
-                    "SAFE-CALL RECOVERY: Hook '%s' original crashed (signal %d) — "
-                    "returning safe defaults (0/0.0). Game continues. [fault %u/%u]",
-                    rec->name.c_str(), crash_sig, n, kGuardTripLimit);
+                    "SAFE-CALL RECOVERY: Hook '%s' signal %d pc=%p lr=%p addr=%p [fault %u/%u]",
+                    rec->name.c_str(), crash_sig,
+                    reinterpret_cast<void*>((uintptr_t)g_hook_fault_pc),
+                    reinterpret_cast<void*>((uintptr_t)g_hook_fault_lr),
+                    reinterpret_cast<void*>((uintptr_t)g_hook_fault_addr), n, kGuardTripLimit);
             }
             if (n >= kGuardTripLimit && !rec->tripped.exchange(true, std::memory_order_relaxed)) {
                 logger::log_warn("NHOOK",
@@ -485,7 +653,7 @@ extern "C" uint64_t dispatch_full(int slot,
             double ret_d0 = 0.0;
             uint64_t* x_args = ctx.x;
 
-            call_original_with_regs(orig, x_args, fsa, ret_x0, ret_d0);
+            call_original_with_regs(orig, x_args, fsa, entry_x8, entry_stack_args, ret_x0, ret_d0);
 
             __builtin_memcpy(&g_hook_recovery_jmp, &saved_jmp, sizeof(sigjmp_buf));
             g_in_hook_original_call = saved_in_call;
@@ -516,9 +684,8 @@ extern "C" uint64_t dispatch_full(int slot,
     }
 
     // Write D0 return value back to save area — asm thunk will restore D0 from
-    // here. Recompute the address from the stack-held slot (NOT the cached &fsa
-    // register a rogue callback may have clobbered — see safe_slot above).
-    s_float_save[safe_slot].d[0] = ctx.ret_d0;
+    // here. The snapshot belongs to this invocation, including nested calls.
+    fsa.d[0] = ctx.ret_d0;
 
     // Return the X0 value — asm thunk passes this through in X0
     return ctx.ret_x0;
@@ -526,34 +693,19 @@ extern "C" uint64_t dispatch_full(int slot,
 
 // ── Assembly thunks ─────────────────────────────────────────────────────
 // Each thunk is a naked function that:
-//   1. Saves D0-D7 to the thread-local save area for its slot
-//   2. Saves X0-X7 to stack (preserved across the setup code)
-//   3. Calls dispatch_full(slot, x0, x1, ..., x7)
-//   4. Restores D0 from save area (float return value)
+//   1. Saves X0-X8 and D0-D7 to its invocation's stack frame
+//   2. Calls dispatch_full(slot, x0, x1, ..., x7, float_save, x8)
+//   4. Restores D0 from the same stack frame (float return value)
 //   5. Returns with both X0 and D0 set correctly
 //
 // We use a macro to generate 64 thunks. Each thunk loads its slot index
 // into a register and branches to a shared body.
 //
-// However, __attribute__((naked)) on AArch64 with Clang/GCC is limited.
-// Instead we use a simpler approach: save D0-D7 to thread-local BEFORE
-// the C++ dispatch, using a small wrapper that's NOT naked.
-//
-// Strategy: Each thunk is a regular C++ function that:
-//   - Uses inline asm to read D0-D7 into local variables
-//   - Stores them into the thread-local save area
-//   - Calls dispatch_full
-//   - Uses inline asm to write D0 return from save area
-//   - Returns X0 value
-//
-// The key insight: at thunk entry, the compiler hasn't clobbered D0-D7 yet
-// because they're callee-saved if we read them FIRST thing. Actually D0-D7
-// are caller-saved (volatile) in AAPCS64, but at function entry they hold
-// the caller's arguments. If we read them before any function call or
-// complex expression, they're still valid.
-//
-// We use __attribute__((noinline)) to prevent the compiler from
-// reordering the inline asm that reads D registers.
+// A regular C++ wrapper is insufficient: the compiler used X8 as a scratch
+// register before our inline assembly. AAPCS64 also uses X8 as the indirect
+// result pointer for large native return values. These naked thunks therefore
+// capture X8 and D0-D7 before compiler-generated code or a call can touch them.
+// The linked-binary verifier checks all 64 thunks after build.
 
 #if defined(__arm__)
 // Android armeabi-v7a is softfp: all call arguments — integer AND float —
@@ -564,35 +716,47 @@ extern "C" uint64_t dispatch_full(int slot,
 #define DEFINE_THUNK(N) \
     __attribute__((noinline)) \
     static uint64_t thunk_##N(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3) { \
-        return dispatch_full(N, a0, a1, a2, a3, 0, 0, 0, 0); \
+        FloatSaveArea fsa{}; \
+        return dispatch_full(N, a0, a1, a2, a3, 0, 0, 0, 0, &fsa, 0, nullptr); \
     }
 #else
+#define NHOOK_STRINGIFY_2(x) #x
+#define NHOOK_STRINGIFY(x) NHOOK_STRINGIFY_2(x)
 #define DEFINE_THUNK(N) \
-    __attribute__((noinline)) \
-    static uint64_t thunk_##N(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, \
-                              uint64_t a4, uint64_t a5, uint64_t a6, uint64_t a7) { \
-        /* Capture D0-D7 IMMEDIATELY — before any other code executes.       */ \
-        /* At function entry, D0-D7 still hold the caller's float arguments. */ \
-        /* The compiler won't have clobbered them yet because this is the    */ \
-        /* very first statement and we use noinline + volatile asm.          */ \
-        FloatSaveArea& fsa = s_float_save[N]; \
+    __attribute__((naked, noinline)) \
+    static uint64_t thunk_##N(uint64_t, uint64_t, uint64_t, uint64_t, \
+                              uint64_t, uint64_t, uint64_t, uint64_t) { \
         __asm__ volatile ( \
-            "stp d0, d1, [%0, #0]  \n" \
-            "stp d2, d3, [%0, #16] \n" \
-            "stp d4, d5, [%0, #32] \n" \
-            "stp d6, d7, [%0, #48] \n" \
-            : : "r" (&fsa) \
-            : "memory" \
+            "sub sp, sp, #192          \n" \
+            "stp x29, x30, [sp, #176] \n" \
+            "stp x0, x1, [sp, #32]    \n" \
+            "stp x2, x3, [sp, #48]    \n" \
+            "stp x4, x5, [sp, #64]    \n" \
+            "stp x6, x7, [sp, #80]    \n" \
+            "str x8, [sp, #96]        \n" \
+            "stp d0, d1, [sp, #104]  \n" \
+            "stp d2, d3, [sp, #120]  \n" \
+            "stp d4, d5, [sp, #136]  \n" \
+            "stp d6, d7, [sp, #152]  \n" \
+            "ldr x9, [sp, #88]        \n" \
+            "str x9, [sp, #0]         \n" \
+            "add x9, sp, #104         \n" \
+            "str x9, [sp, #8]         \n" \
+            "ldr x9, [sp, #96]        \n" \
+            "str x9, [sp, #16]        \n" \
+            "add x9, sp, #192         \n" \
+            "str x9, [sp, #24]        \n" \
+            "mov w0, #" NHOOK_STRINGIFY(N) " \n" \
+            "ldp x1, x2, [sp, #32]    \n" \
+            "ldp x3, x4, [sp, #48]    \n" \
+            "ldp x5, x6, [sp, #64]    \n" \
+            "ldr x7, [sp, #80]        \n" \
+            "bl dispatch_full         \n" \
+            "ldr d0, [sp, #104]      \n" \
+            "ldp x29, x30, [sp, #176] \n" \
+            "add sp, sp, #192         \n" \
+            "ret                      \n" \
         ); \
-        /* Dispatch — handles pre/post callbacks and original call */ \
-        uint64_t ret = dispatch_full(N, a0, a1, a2, a3, a4, a5, a6, a7); \
-        /* Restore D0 from save area (float return value) */ \
-        __asm__ volatile ( \
-            "ldr d0, [%0, #0] \n" \
-            : : "r" (&fsa) \
-            : "d0" \
-        ); \
-        return ret; \
     }
 #endif
 
@@ -644,6 +808,55 @@ HookId install(const std::string& symbol, NativePreCallback pre, NativePostCallb
         return 0;
     }
     return install_at(addr, symbol, pre, post, key);
+}
+
+HookId install_vtable_preflight_guard(void* function, unsigned object_arg,
+                                      const std::vector<uint32_t>& slots,
+                                      const char* name) {
+    if (!function || object_arg >= 8 || slots.empty() || slots.size() > 16)
+        return 0;
+    for (uint32_t offset : slots) {
+        if ((offset & (sizeof(uintptr_t) - 1)) || offset > 0x10000)
+            return 0;
+    }
+    const std::string guard_name = name ? name : "vtable_preflight";
+    auto rejected = std::make_shared<std::atomic<uint32_t>>(0);
+    return install_at(function, guard_name,
+        [object_arg, slots, guard_name, rejected](NativeCallContext& ctx) {
+            uintptr_t object = static_cast<uintptr_t>(ctx.x[object_arg]);
+            uintptr_t vtable = 0;
+            bool valid = object && safe_call::safe_memcpy(&vtable,
+                            reinterpret_cast<void*>(object), sizeof(vtable));
+            if (valid && vtable) {
+                for (uint32_t offset : slots) {
+                    uintptr_t method = 0;
+                    if (!safe_call::safe_memcpy(&method,
+                            reinterpret_cast<void*>(vtable + offset), sizeof(method)) ||
+                            !method || (method & 3)) {
+                        valid = false;
+                        break;
+                    }
+                    uint32_t first_instruction = 0;
+                    if (!safe_call::safe_memcpy(&first_instruction,
+                            reinterpret_cast<void*>(method), sizeof(first_instruction))) {
+                        valid = false;
+                        break;
+                    }
+                }
+            } else {
+                valid = false;
+            }
+            if (!valid) {
+                ctx.blocked = true;
+                ctx.ret_override = true;
+                ctx.ret_x0 = 0;
+                ctx.ret_d0 = 0.0;
+                uint32_t n = rejected->fetch_add(1, std::memory_order_relaxed) + 1;
+                if (n <= 3)
+                    logger::log_warn("NHOOK", "%s: rejected invalid object %p before original (hit %u)",
+                                     guard_name.c_str(), reinterpret_cast<void*>(object), n);
+            }
+        }, nullptr, guard_name);
 }
 
 HookId install_at(void* addr, const std::string& name,

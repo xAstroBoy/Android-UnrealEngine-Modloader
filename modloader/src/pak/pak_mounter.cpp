@@ -777,6 +777,15 @@ namespace pak_mounter
             return;
         }
 
+        // No custom PAK means there is nothing to mount. Avoid probing
+        // stripped FPlatformFileManager symbols and reporting a false startup
+        // failure on games that use only Lua mods.
+        if (!dir_has_readable_pak(paths::paks_dir()))
+        {
+            logger::log_info("PAK", "No readable custom PAKs; proactive mount not needed");
+            return;
+        }
+
         // Proactive resolution — early hooks may not have fired yet
         logger::log_info("PAK", "Custom PAKs not yet mounted — trying proactive resolution...");
         void *pf = get_pak_platform_file();

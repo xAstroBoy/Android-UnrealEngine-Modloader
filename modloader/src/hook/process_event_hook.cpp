@@ -125,6 +125,9 @@ namespace pe_hook
         int resolve_attempts;
     };
     static std::vector<UnresolvedHook> s_unresolved;
+    // ProcessEvent reads this without taking the registration lock. Never read
+    // the vector itself outside that lock: concurrent registration can reallocate it.
+    static std::atomic<size_t> s_unresolved_count{0};
 
     // Global hooks (fire on every call — keep minimal)
     static std::vector<HookEntry> s_global_pre_hooks;
@@ -231,6 +234,7 @@ namespace pe_hook
                                  (unsigned long)it->id, it->func_path.c_str(),
                                  reinterpret_cast<uintptr_t>(ptr));
                 it = s_unresolved.erase(it);
+                s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
             }
             else
             {
@@ -376,6 +380,8 @@ namespace pe_hook
             if (!s_draining && !mod_loader::is_any_mod_loading())
             {
                 s_draining = true;
+                struct DrainReset { bool &flag; ~DrainReset() noexcept { flag = false; } } reset{s_draining};
+                try {
                 std::vector<std::function<void()>> batch;
                 batch.reserve(MAX_PER_TICK);
                 {
@@ -392,7 +398,13 @@ namespace pe_hook
                 }
                 for (auto &fn : batch)
                 {
-                    fn();
+                    try {
+                        fn();
+                    } catch (const std::exception &e) {
+                        logger::log_error("PE", "game-thread task threw: %s", e.what());
+                    } catch (...) {
+                        logger::log_error("PE", "game-thread task threw an unknown exception");
+                    }
                 }
 
                 // Tick delayed actions (ExecuteWithDelay, LoopAsync, etc.)
@@ -410,8 +422,11 @@ namespace pe_hook
 
                 // Notify class rebuilder for instance tracking (lightweight check)
                 rebuilder::tick(self, func, parms);
-
-                s_draining = false;
+                } catch (const std::exception &e) {
+                    logger::log_error("PE", "deferred game-thread drain threw: %s", e.what());
+                } catch (...) {
+                    logger::log_error("PE", "deferred game-thread drain threw an unknown exception");
+                }
             }
         }
 
@@ -528,7 +543,7 @@ namespace pe_hook
         // Uses try_to_lock to avoid blocking — skips if lock is contended.
         // This replaces the old GUObjectArray scan which caused game freezes
         // (250ms+ under write lock when multiple hooks were unresolved).
-        if (!s_unresolved.empty())
+        if (s_unresolved_count.load(std::memory_order_acquire) != 0)
         {
             std::unique_lock<std::shared_mutex> wlock(s_hooks_rwlock, std::try_to_lock);
             if (wlock.owns_lock() && !s_unresolved.empty())
@@ -588,6 +603,7 @@ namespace pe_hook
                                              reinterpret_cast<uintptr_t>(func),
                                              obj_class_name.c_str(), cur_owner_class.c_str());
                             uit = s_unresolved.erase(uit);
+                            s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
                             resolved_this = true;
                         }
                     }
@@ -613,6 +629,7 @@ namespace pe_hook
                                              (unsigned long)uit->id, uit->func_path.c_str(),
                                              reinterpret_cast<uintptr_t>(func));
                             uit = s_unresolved.erase(uit);
+                            s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
                             resolved_this = true;
                         }
                     }
@@ -680,7 +697,8 @@ namespace pe_hook
             uh.pre_cb = callback;
             uh.resolve_attempts = 0;
             s_unresolved.push_back(uh);
-            logger::log_warn("HOOK", "Pre-hook #%lu registered: %s (lazy resolve — not yet found)",
+            s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
+            logger::log_info("HOOK", "Pre-hook #%lu registered: %s (pending live resolution)",
                              (unsigned long)id, func_path.c_str());
         }
         return id;
@@ -716,7 +734,8 @@ namespace pe_hook
             uh.post_cb = callback;
             uh.resolve_attempts = 0;
             s_unresolved.push_back(uh);
-            logger::log_warn("HOOK", "Post-hook #%lu registered: %s (lazy resolve — not yet found)",
+            s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
+            logger::log_info("HOOK", "Post-hook #%lu registered: %s (pending live resolution)",
                              (unsigned long)id, func_path.c_str());
         }
         return id;
@@ -798,6 +817,7 @@ namespace pe_hook
                            [id](const UnresolvedHook &h)
                            { return h.id == id; }),
             s_unresolved.end());
+        s_unresolved_count.store(s_unresolved.size(), std::memory_order_release);
         // Remove from globals
         auto remove_fn = [id](std::vector<HookEntry> &vec)
         {

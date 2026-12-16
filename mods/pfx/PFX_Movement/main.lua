@@ -6,8 +6,8 @@
 --                         game default 200.0
 --   • Turn speed        = PFX settings "Settings.Movement.SmoothMovement.RotationSpeed"
 --                         stored as a float in the master settings buffer:
---                            A = *(PFXPlayerSettingsManager + 0x40);  RotationSpeed = A+76
---                         game default 50.0
+--                            A = *(PFXPlayerSettingsManager + 0x48);  RotationSpeed = A+76
+--                         current game default 100.0
 --   • Comfort tunnel    = "Settings.Movement.SmoothMovement.TunnelingIntensity" = A+72
 --                         (0 => vignette never closes).  The pawn renders it via
 --                         CurrentTunnelWidth (double @3312); with intensity 0 it stays wide.
@@ -48,12 +48,38 @@ end
 -- IsValid() check). The cache self-heals across a table load: the recreated pawn
 -- fails IsValid() and we re-resolve once.
 local _sm_cache = nil
+local _sm_scan_cursor = 0
+local _sm_retry_after = 0
 local _move_diag = {sm_miss=0, pawn_miss=0, ticks=0, pawn_ms=0, settings_ms=0}
+pcall(function()
+  NotifyOnNewObject("PFXPlayerSettingsManager", function(o)
+    if o and o.IsValid and o:IsValid() then _sm_cache = o end
+  end)
+end)
 local function settings_mgr()
   if _sm_cache and _sm_cache.IsValid and _sm_cache:IsValid() then return _sm_cache end
-  _move_diag.sm_miss = _move_diag.sm_miss + 1
-  local o = FindFirstOf("PFXPlayerSettingsManager")
-  _sm_cache = (o and o.IsValid and o:IsValid()) and o or nil
+  _sm_cache = nil
+  if os.time() < _sm_retry_after then return nil end
+  if FindAllOfSlice then
+    local part = FindAllOfSlice("PFXPlayerSettingsManager", _sm_scan_cursor, 4096)
+    for _, o in ipairs(part.items or {}) do
+      if o and o.IsValid and o:IsValid() then
+        _sm_cache = o
+        _sm_scan_cursor = 0
+        return o
+      end
+    end
+    _sm_scan_cursor = part.next or 0
+    if part.done then
+      _sm_scan_cursor = 0
+      _sm_retry_after = os.time() + 2
+      _move_diag.sm_miss = _move_diag.sm_miss + 1
+    end
+  else
+    local o = FindFirstOf("PFXPlayerSettingsManager")
+    _sm_cache = (o and o.IsValid and o:IsValid()) and o or nil
+    _sm_retry_after = os.time() + 10
+  end
   return _sm_cache
 end
 
@@ -61,13 +87,18 @@ end
 local function settings_buf()
   local o = settings_mgr()
   if not o then return 0 end
-  local A = MemReadU64(PtrToInt(o:GetAddress()) + 64)
+  local A = MemReadU64(PtrToInt(o:GetAddress()) + 72)
   if A < 0x1000000000 or A > 0x80000000000 then return 0 end
+  local rot = MemReadFloat(A + OFF_ROT)
+  if not rot or rot < 0 or rot > 1000 then return 0 end
   return A
 end
 
 local _pawn_cache = nil
-local _next_pawn_lookup = 0
+local _last_rot_write_ok = nil
+local _last_rot_after = nil
+local _pawn_scan_cursor = 0
+local _pawn_retry_after = 0
 pcall(function()
   NotifyOnNewObject("BP_VR_Pawn_C", function(o)
     if o and o.IsValid and o:IsValid() then _pawn_cache = o end
@@ -75,15 +106,28 @@ pcall(function()
 end)
 local function pawn()
   if _pawn_cache and _pawn_cache.IsValid and _pawn_cache:IsValid() then return _pawn_cache end
-  local now = os.clock()
-  if now < _next_pawn_lookup then return nil end
-  -- The spawn hook above restores the cache immediately on a level change.
-  -- A fallback full object scan is needed only rarely when the hook was late.
-  _next_pawn_lookup = now + 300
-  _move_diag.pawn_miss = _move_diag.pawn_miss + 1
-  local p = FindFirstOf("BP_VR_Pawn_C")
-  _pawn_cache = (p and p.IsValid and p:IsValid()) and p or nil
-  return _pawn_cache
+  return nil
+end
+
+-- A pawn can predate NotifyOnNewObject, or be replaced on a table change.
+-- Search in bounded slices so reacquisition cannot pause one VR frame with
+-- a full GUObjectArray walk (measured at 160ms in the previous boot).
+local function scan_pawn_slice()
+  if pawn() or os.time() < _pawn_retry_after then return end
+  local part = FindAllOfSlice("BP_VR_Pawn_C", _pawn_scan_cursor, 4096)
+  for _, p in ipairs(part.items or {}) do
+    if p and p.IsValid and p:IsValid() then
+      _pawn_cache = p
+      _pawn_scan_cursor = 0
+      return
+    end
+  end
+  _pawn_scan_cursor = part.next or 0
+  if part.done then
+    _pawn_scan_cursor = 0
+    _pawn_retry_after = os.time() + 2
+    _move_diag.pawn_miss = _move_diag.pawn_miss + 1
+  end
 end
 
 -- ── Apply the three settings (idempotent; only writes when different) ────────
@@ -101,7 +145,8 @@ local function apply()
     local A = settings_buf()
     if A ~= 0 then
       if math.abs((MemReadFloat(A + OFF_ROT) or 0) - CFG.ROT) > 0.01 then
-        MemWriteFloat(A + OFF_ROT, CFG.ROT)
+        _last_rot_write_ok = MemWriteFloat(A + OFF_ROT, CFG.ROT)
+        _last_rot_after = MemReadFloat(A + OFF_ROT)
       end
       if CFG.TUNNEL and (MemReadFloat(A + OFF_TUNNEL) or 0) ~= 0.0 then
         MemWriteFloat(A + OFF_TUNNEL, 0.0)
@@ -119,7 +164,14 @@ local function apply()
 end
 
 unharden()
+scan_pawn_slice()
 apply()
+LoopAsync(250, function()
+  if _G._MOVE_GEN ~= MY_GEN then return true end
+  pcall(scan_pawn_slice)
+  pcall(settings_mgr)
+  return false
+end)
 LoopAsync(3000, function()
   if _G._MOVE_GEN ~= MY_GEN then return true end   -- superseded by a reload
   -- PFX_0_Core already keeps the process dumpable every 1.5s. Repeating
@@ -152,8 +204,9 @@ pcall(function() RegisterCommand("move_status", function()
   local spd = p and tostring(p:Get("SmoothMoveSpeed")) or "no-pawn"
   local rot = (A ~= 0) and string.format("%.1f", MemReadFloat(A + OFF_ROT)) or "?"
   local tun = (A ~= 0) and string.format("%.1f", MemReadFloat(A + OFF_TUNNEL)) or "?"
-  return string.format("%s: enabled=%s | SmoothMoveSpeed=%s RotationSpeed=%s Tunnel=%s (want spd=%.0f rot=%.0f noTunnel=%s)",
-    TAG, tostring(CFG.ENABLED), spd, rot, tun, CFG.SPEED, CFG.ROT, tostring(CFG.TUNNEL))
+  return string.format("%s: enabled=%s | SmoothMoveSpeed=%s RotationSpeed=%s Tunnel=%s A=0x%X rotWrite=%s rotAfter=%s (want spd=%.0f rot=%.0f noTunnel=%s)",
+    TAG, tostring(CFG.ENABLED), spd, rot, tun, A, tostring(_last_rot_write_ok), tostring(_last_rot_after),
+    CFG.SPEED, CFG.ROT, tostring(CFG.TUNNEL))
 end) end)
 
 _G.PFX_Movement = {

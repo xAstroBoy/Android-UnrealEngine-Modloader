@@ -47,6 +47,12 @@ local hook_ids          = {}      -- registered hook IDs for cleanup
 
 -- Cached subsystems
 local cache = {}
+local function table_active()
+    local core = _G.PFXCore
+    if not core or not core.get_S then return false end
+    local ok, s = pcall(core.get_S)
+    return ok and type(s) == "number" and s ~= 0
+end
 
 local function get_store_manager()
     if is_live(cache.sm) then return cache.sm end
@@ -114,8 +120,8 @@ end
 local function set_debug_unlock(val)
     local sm = get_store_manager()
     if not sm then
-        Log(TAG .. ": WARN — no StoreManager found, retrying in 5s")
-        ExecuteWithDelay(5000, function() set_debug_unlock(val) end)
+        -- The StoreManager belongs to the hub. Never stack a new timer for
+        -- every caller while a table is active; activation retries as a whole.
         return false
     end
     local ok, applied = pcall(function()
@@ -253,6 +259,71 @@ local function enumerate_chunks()
     return chunks_found
 end
 
+-- Startup enumeration uses bounded GUObjectArray slices. The synchronous
+-- enumerators above remain available to explicit bridge commands.
+local function enumerate_sliced(class_name, done)
+    if not FindAllOfSlice then
+        local all = FindAllOf(class_name) or {}
+        done(all)
+        return
+    end
+    local found, cursor = {}, 0
+    local function step()
+        if _G._PRES_GEN ~= MY_GEN then return end
+        local part = FindAllOfSlice(class_name, cursor, 512)
+        for _, obj in ipairs(part.items or {}) do found[#found + 1] = obj end
+        cursor = part.next
+        if part.done then done(found)
+        else ExecuteWithDelay(16, step) end
+    end
+    ExecuteWithDelay(16, step)
+end
+
+local function enumerate_tables_sliced(done)
+    enumerate_sliced("PFXVRTableInfo", function(infos)
+        tables_found = {}
+        for i, info in ipairs(infos) do
+            if is_live(info) then
+                local name = info:GetName() or "?"
+                local pitId, included = 0, false
+                pcall(function() pitId = info:Get("PitID") end)
+                pcall(function() included = info:Get("IncludedInBaseGame") end)
+                tables_found[#tables_found + 1] = {
+                    index = i - 1, name = tostring(name), pitId = pitId,
+                    included = included, disabled = false, info = info,
+                }
+            end
+        end
+        Log(TAG .. ": Found " .. #tables_found .. " tables (sliced)")
+        done()
+    end)
+end
+
+local function enumerate_chunks_sliced(done)
+    enumerate_sliced("PFXPakChunkerTable", function(chunkers)
+        chunks_found = {}
+        for _, c in ipairs(chunkers) do
+            if is_live(c) then
+                local entry = { name = c:GetName(), chunks = {} }
+                pcall(function()
+                    local map = c:Get("PrimaryAssetLabelAndChunkIdMap")
+                    if map then entry.chunkMap = tostring(map) end
+                end)
+                pcall(function()
+                    local ti = c:Get("TableInfoCache")
+                    if is_live(ti) then
+                        entry.tableName = ti:GetName()
+                        entry.pitId = ti:Get("PitID")
+                    end
+                end)
+                chunks_found[#chunks_found + 1] = entry
+            end
+        end
+        Log(TAG .. ": Found " .. #chunks_found .. " PakChunkerTable entries (sliced)")
+        done()
+    end)
+end
+
 -- ============================================================================
 -- 6. CHECK STORE BUNDLES
 -- ============================================================================
@@ -319,18 +390,9 @@ local function force_download_all()
     -- Mark all as base game
     force_all_tables_included()
 
-    -- Try to trigger preload for all tables
-    local tpm = get_table_preload_manager()
-    if tpm then
-        pcall(function()
-            -- Set high preload count to force loading all
-            tpm:Set("PreLoadedRecentTableCount", 999)
-            tpm:Set("PreLoadFavouriteTable", true)
-            Log(TAG .. ": PreLoadedRecentTableCount set to 999")
-        end)
-    end
-
-    -- Try to load each table to trigger chunk downloads
+    -- Download each missing chunk below. Raising the recent-table preload
+    -- count to 999 also loaded table textures into the hub and exhausted the
+    -- Quest graphics budget; it is unrelated to chunk acquisition.
     local gi = get_game_instance()
     local triggered = 0
     for _, t in ipairs(tables_found) do
@@ -501,13 +563,13 @@ local function desc_pits(desc)
 end
 
 local function pin_download_states()
-    local base = YUP.GetLibBase(); if not base or base == 0 then return 0 end
+    local base = YUP.GetLibBase(); if not base or base == 0 then return 0, false, false end
     local mgr = MemReadU64(base + MGR_RVA)
-    if not (mgr and mgr > 0x1000 and mgr < 0x8000000000) then return 0 end
+    if not (mgr and mgr > 0x1000 and mgr < 0x8000000000) then return 0, false, false end
     local n = MemReadU64(mgr + DESC_CNT) & 0xFFFFFFFF
     local a = MemReadU64(mgr + DESC_ARR)
     -- validate: bogus count/ptr (wrong build/offset) -> safe no-op, never corrupt
-    if not (a and a > 0x1000 and a < 0x8000000000 and n > 0 and n < 256) then return 0 end
+    if not (a and a > 0x1000 and a < 0x8000000000 and n > 0 and n < 256) then return 0, false, false end
 
     -- pass 1: collect states; any desc in 3/4/5 = a real download/mount running
     local descs, states, downloading = {}, {}, false
@@ -556,7 +618,8 @@ local function pin_download_states()
     end
     remote_seen = seen_now
     _G._DLPIN_TOTAL = _G._DLPIN_TOTAL + flipped
-    return flipped
+    local pending = downloading or have_missing or next(seen_now) ~= nil
+    return flipped, pending, true
 end
 
 local function install_download_pin()
@@ -564,10 +627,21 @@ local function install_download_pin()
     dlpin_on = true
     pcall(pin_download_states)                    -- immediate first pass
     local tick = 0
-    LoopAsync(2000, function()                    -- slow + cheap: states don't revert
-        if _G._PRES_GEN ~= MY_GEN then return true end
+    local settled_ticks = 0
+    LoopAsync(2000, function()
+        if _G._PRES_GEN ~= MY_GEN then dlpin_on = false; return true end
         tick = tick + 1
-        pcall(pin_download_states)
+        local ok, flipped, pending, ready = pcall(pin_download_states)
+        local content_complete = false
+        if #tables_found > 0 then
+            pcall(function() content_complete = #missing_tables(false) == 0 end)
+        end
+        if ok and ((ready and not pending and flipped == 0) or
+                   (not ready and content_complete)) then
+            settled_ticks = settled_ticks + 1
+        else
+            settled_ticks = 0
+        end
         -- ~10s: re-check the disk so a finished download flips its table to
         -- "present", drops acquire back off, and tells the player
         if tick % 5 == 0 then
@@ -580,6 +654,11 @@ local function install_download_pin()
                     end
                 end
             end)
+        end
+        if settled_ticks >= 5 then
+            dlpin_on = false
+            Log(TAG .. ": download states settled; periodic pin stopped")
+            return true
         end
         return false
     end)
@@ -643,10 +722,10 @@ end) end)
 local activation_scheduled, activation_started = false, false
 local function activate_preservation()
     if activation_started then return true end
-    if not base_chunks then
+    if not base_chunks or table_active() then
         if not activation_scheduled then
             activation_scheduled = true
-            ExecuteWithDelay(500, function()
+            ExecuteWithDelay(5000, function()
                 activation_scheduled = false
                 if _G._PRES_GEN == MY_GEN then activate_preservation() end
             end)
@@ -688,13 +767,13 @@ local function activate_preservation()
 
     ExecuteWithDelay(50, function()
         if _G._PRES_GEN ~= MY_GEN then return end
-        timed("enumerate tables", enumerate_tables)
-        ExecuteWithDelay(50, function()
+        enumerate_tables_sliced(function()
             if _G._PRES_GEN ~= MY_GEN then return end
-            timed("mark base content", force_all_tables_included)
             ExecuteWithDelay(50, function()
                 if _G._PRES_GEN ~= MY_GEN then return end
-                timed("enumerate chunks", enumerate_chunks)
+                timed("mark base content", force_all_tables_included)
+                enumerate_chunks_sliced(function()
+                if _G._PRES_GEN ~= MY_GEN then return end
                 local miss, index = {}, 1
                 local function scan_presence()
                     if _G._PRES_GEN ~= MY_GEN then return end
@@ -719,8 +798,9 @@ local function activate_preservation()
                         .. " tables, " .. #miss .. " missing content, " .. #chunks_found .. " chunk mappings")
                 end
                 ExecuteWithDelay(20, scan_presence)
-            end)
+                end)
         end)
+    end)
     end)
 
     return true
@@ -940,23 +1020,3 @@ Log(TAG .. ":   pres_status       — Show current state")
 Log(TAG .. ":   pres_check_owned <idx> — Check ownership for table")
 Log(TAG .. ":   pres_table_info <idx>  — Dump table properties")
 Log(TAG .. ":   pres_own_table <idx>   — Force single table owned")
-
--- Auto-activate after game is ready (retries every 10s via LoopAsync)
-ExecuteWithDelay(10000, function()
-    if pres_auto_activated then return end
-    Log(TAG .. ": AUTO: attempting preservation activation...")
-    local ok = pcall(activate_preservation)
-    if ok and #tables_found > 0 then
-        pres_auto_activated = true
-        Log(TAG .. ": AUTO: preservation activated")
-        Notify(TAG, "Tables unlocked — " .. #tables_found .. " found")
-    else
-        Log(TAG .. ": AUTO: activation deferred (game not ready, retrying in 10s)")
-        ExecuteWithDelay(10000, function()
-            if not pres_auto_activated then
-                pcall(activate_preservation)
-                if #tables_found > 0 then pres_auto_activated = true end
-            end
-        end)
-    end
-end)

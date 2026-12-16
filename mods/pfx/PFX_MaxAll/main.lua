@@ -44,6 +44,7 @@ local function V(...) if VERBOSE then Log(TAG .. " [V] " .. string.format(...)) 
 -- a hot-reload cleanly supersedes the previous loops instead of stacking them.
 _G._MAXALL_GEN = (_G._MAXALL_GEN or 0) + 1
 local MY_GEN = _G._MAXALL_GEN
+local save_dirty = false
 
 Log(TAG .. ": Loading v27...")
 
@@ -59,6 +60,9 @@ local state = {
     entries_unlocked = 0,
     entries_unlock_fail = 0,
     entries_cm_unlock = 0,
+    entries_scanned = 0,
+    entries_total = 0,
+    entries_done = false,
     brandnew_cleared = 0,
     trophy_seen = 0,
     leagues = 0,
@@ -102,6 +106,8 @@ local function is_live(obj)
     return not name:match("^Default__") and not name:match("^REINST_") and not name:match("^SKEL_")
 end
 
+local _tw_cache, _tw_retry_after = nil, 0
+
 -- Memoized "is this slot component owned by a trophy slot?" check.
 -- HOOK 3 (RestoreSlotEntryFromProfile) and HOOK 4 (ChangeSlotEntry) fire for
 -- EVERY slot on EVERY hub/level load — hundreds of calls in a burst. Resolving
@@ -116,17 +122,25 @@ local _trophy_cache = {}
 local _trophy_cache_n = 0
 local function is_trophy_slot(self)
     if not self then return false end
-    local key = tostring(self)
+    local key = self:ToHex()
     local cached = _trophy_cache[key]
     if cached ~= nil then return cached end
     local result = false
+    local resolved = false
     pcall(function()
         if not is_live(self) then return end
         local outer = self:GetOuter()
-        if outer and is_live(outer) and outer:GetClass():GetName() == "BP_TrophyCollectibleSlot_C" then
-            result = true
-        end
+        if not outer or not is_live(outer) then return end
+        local cls = outer:GetClass()
+        if not cls then return end
+        local name = cls:GetName()
+        if not name or name == "" then return end
+        result = name == "BP_TrophyCollectibleSlot_C"
+        resolved = true
     end)
+    -- A streaming slot can exist before its owner/class is initialized.
+    -- Caching that provisional false permanently prevents grab protection.
+    if not resolved then return false end
     if _trophy_cache_n > 4096 then _trophy_cache = {}; _trophy_cache_n = 0 end
     _trophy_cache[key] = result
     _trophy_cache_n = _trophy_cache_n + 1
@@ -138,7 +152,7 @@ end
 local _taken_trophy_slots = {}
 local function slot_has_held_trophy(csr)
     if not csr or not is_trophy_slot(csr) then return false end
-    if _taken_trophy_slots[tostring(csr)] then return true end
+    if _taken_trophy_slots[csr:ToHex()] then return true end
     local held = false
     pcall(function()
         local actor = csr:Get("SpawnedActor")
@@ -170,25 +184,24 @@ end
 pcall(function()
     RegisterPreHook("AC_CollectibleSlot_C:OnActiveItemGrabbed", function(self)
         if is_trophy_slot(self) then
-            _taken_trophy_slots[tostring(self)] = true
-            Log(TAG .. ": trophy taken from wall " .. tostring(self))
+            _taken_trophy_slots[self:ToHex()] = true
         end
     end)
 end)
 
 local _held_trophy_actors = {}
+local request_trophy_maintenance
 pcall(function()
     RegisterPreHook("BP_Collectible_Trophy_Base_C:OnGrabStart", function(self)
-        _held_trophy_actors[tostring(self)] = true
-        Log(TAG .. ": trophy actor grab start " .. tostring(self))
+        _held_trophy_actors[self:ToHex()] = true
     end)
     RegisterPreHook("BP_Collectible_Trophy_Base_C:OnGrabEnd", function(self)
-        _held_trophy_actors[tostring(self)] = nil
-        Log(TAG .. ": trophy actor grab end " .. tostring(self))
+        _held_trophy_actors[self:ToHex()] = nil
+        if request_trophy_maintenance then request_trophy_maintenance(1500) end
     end)
     for _, fn in ipairs({"StartReturnTimer", "ReturnToOriginalPlace"}) do
         RegisterPreHook("BP_Collectible_Trophy_Base_C:" .. fn, function(self)
-            if _held_trophy_actors[tostring(self)] then
+            if _held_trophy_actors[self:ToHex()] then
                 Log(TAG .. ": blocked " .. fn .. " for held trophy")
                 return "BLOCK"
             end
@@ -225,7 +238,10 @@ end
 local _hub_wall_cache, _hub_wall_retry_after = nil, 0
 pcall(function()
     NotifyOnNewObject("BP_Hub_TrophyWall_C_C", function(obj)
-        if obj and is_live(obj) then _hub_wall_cache = obj end
+        if obj and is_live(obj) then
+            _hub_wall_cache = obj
+            if request_trophy_maintenance then request_trophy_maintenance(2000) end
+        end
     end)
 end)
 local function find_hub_wall()
@@ -469,9 +485,9 @@ local function fix_all_trophies()
                 if not entryName then return end
                 local physEntry = holoToPhysical[entryName]
                 if not physEntry then return end
-                pcall(function() slot:Set("m_slotEntry", physEntry) end)
+                local swapped = pcall(function() slot:Set("m_slotEntry", physEntry) end)
                 -- NOTE: Do NOT call OnSlotEntryChanged — it triggers destroy+respawn cascade
-                dataSwapped = dataSwapped + 1
+                if swapped then dataSwapped = dataSwapped + 1; save_dirty = true end
             end)
         end)
     end
@@ -484,6 +500,7 @@ local function fix_all_trophies()
         Log(TAG .. ": Trophy fix: no TrophyWall found")
         return dataSwapped
     end
+    _tw_cache = tw
 
     local slots = nil
     pcall(function() slots = tw:Get("TrophySlots") end)
@@ -548,7 +565,11 @@ local function fix_all_trophies()
     state.trophy_respawned = respawned
 
     -- Set trophy wall hologram hidden flag
-    pcall(function() tw:Set("IsHologramTrophiesHidden", true) end)
+    pcall(function()
+        if tw:Get("IsHologramTrophiesHidden") ~= true then
+            tw:Set("IsHologramTrophiesHidden", true)
+        end
+    end)
 
     Log(TAG .. ": Trophy fix: dataSwapped=" .. dataSwapped
         .. " respawned=" .. respawned
@@ -562,11 +583,28 @@ local function fix_all_trophies()
     -- grab system can reach the IsGrabDisabled() check (HOOK 0 handles that).
     ExecuteWithDelay(6000, function()
         local unlocked = 0
-        pcall(function()
-            local actors = FindAllOf("BP_Collectible_Trophy_Base_C")
-            if not actors then return end
-            local gcClass = FindClass("GrabComponent_C")
-            for _, actor in ipairs(actors) do
+        local actors, gcClass
+        local ok = pcall(function()
+            -- Wall trophies are concrete Blueprint subclasses of this base.
+            -- Exact-class lookup misses them and leaves every GrabComponent
+            -- locked (the previous run reported 0 unlocked components).
+            actors = FindAllOf("BP_Collectible_Trophy_Base_C", true)
+            gcClass = FindClass("GrabComponent_C")
+        end)
+        if not ok or not actors then return end
+        local actor_index = 1
+        local function unlock_next()
+            if _G._MAXALL_GEN ~= MY_GEN then return end
+            local actor = actors[actor_index]
+            if not actor then
+                state.trophy_actors_spawned = unlocked
+                Log(TAG .. ": GrabComponent unlock: " .. unlocked .. " trophy grab components unlocked")
+                return
+            end
+            actor_index = actor_index + 1
+            -- One actor per game-thread turn keeps reflection and component
+            -- writes from producing a multi-second stall on the hub wall.
+            pcall(function()
                 pcall(function()
                     if not is_live(actor) then return end
                     if gcClass then
@@ -584,10 +622,10 @@ local function fix_all_trophies()
                         pcall(function() actor:Set("IsPhysicsEnabled", false) end)
                     end
                 end)
-            end
-        end)
-        state.trophy_actors_spawned = unlocked
-        Log(TAG .. ": GrabComponent unlock: " .. unlocked .. " trophy grab components unlocked")
+            end)
+            ExecuteWithDelay(16, unlock_next)
+        end
+        unlock_next()
     end)
 
     return dataSwapped + respawned
@@ -655,12 +693,13 @@ local function start_trophy_sweep()
     Log(TAG .. ": Starting incremental trophy sweep (data-only, hub-only)")
 
     local sweep_wall, sweep_cursor, sweep_retry_after = nil, 1, 0
+    local clean_slots = 0
     LoopAsync(500, function()
-        if _G._MAXALL_GEN ~= MY_GEN then return true end
+        if _G._MAXALL_GEN ~= MY_GEN then trophySweepStarted = false; return true end
         local t0 = os.clock()
         if not trophyMapReady then return false end  -- keep waiting
 
-        local fixed = 0
+        local fixed, inspected_slots = 0, 0
         pcall(function()
             local tw = sweep_wall
             if not tw or not is_live(tw) then
@@ -668,6 +707,7 @@ local function start_trophy_sweep()
                 tw = FindFirstOf("BP_Hub_TrophyWall_C_C")
                 sweep_wall = tw
                 sweep_cursor = 1
+                clean_slots = 0
                 sweep_retry_after = os.time() + 5
             end
             if not tw then return end  -- not in hub, skip
@@ -677,6 +717,7 @@ local function start_trophy_sweep()
             local slot_count = #slots
             if slot_count == 0 then return end
             for _ = 1, math.min(5, slot_count) do
+                inspected_slots = inspected_slots + 1
                 local i = sweep_cursor
                 if i > slot_count then i = 1 end
                 sweep_cursor = (i % slot_count) + 1
@@ -707,10 +748,24 @@ local function start_trophy_sweep()
         if dt > 100 then Log(TAG .. ": slow trophy sweep " .. string.format("%.2f", dt) .. "ms") end
 
         if fixed > 0 then
+            clean_slots = 0
             state.trophy_sweep_fixes = state.trophy_sweep_fixes + fixed
             Log(TAG .. ": Trophy sweep fixed=" .. fixed .. " dt_ms=" .. string.format("%.2f", dt))
+        else
+            clean_slots = clean_slots + inspected_slots
         end
-        return false  -- keep polling forever
+        if not sweep_wall and sweep_retry_after > 0 then
+            trophySweepStarted = false
+            return true
+        end
+        local slots = nil
+        pcall(function() if sweep_wall and is_live(sweep_wall) then slots = sweep_wall:Get("TrophySlots") end end)
+        if slots and #slots > 0 and clean_slots >= #slots then
+            trophySweepStarted = false
+            Log(TAG .. ": Trophy sweep complete; waiting for wall/grab event")
+            return true
+        end
+        return false
     end)
 end
 
@@ -728,7 +783,6 @@ local RESPAWN_SETTLE_SECONDS = 8
 -- Cached trophy wall — FindFirstOf walks the whole 43k+ GUObjectArray; the
 -- watchdog called it EVERY tick (every 350ms in the hub). The wall is a long-lived
 -- hub actor, so cache it and only re-scan when the cached one dies.
-local _tw_cache, _tw_retry_after = nil, 0
 local function get_trophy_wall()
     if _tw_cache and is_live(_tw_cache) then return _tw_cache end
     _tw_cache = nil
@@ -748,35 +802,49 @@ local _slot_healed = {}
 local _slot_respawn_retry_after = {}
 local _watchdog_slot_cursor = 1
 local WATCHDOG_SLOTS_PER_TICK = 3
+local watchdog_clean_slots = 0
+local watchdog_last_respawn_at = 0
 
 local function heal_trophy_visibility_once()
     if not trophyMapReady then return 0, 0 end
 
     local healed = 0
     local respawn = 0
+    local inspected_slots = 0
+    local total_slots = 0
+    local timing = {wall = 0, slots = 0, held = 0, body = 0}
     pcall(function()
+        local t = os.clock()
         local tw = get_trophy_wall()
+        timing.wall = (os.clock() - t) * 1000
         if not tw then return end
+        t = os.clock()
         local slots = tw:Get("TrophySlots")
+        timing.slots = (os.clock() - t) * 1000
         if not slots then return end
 
         local slot_count = #slots
+        total_slots = slot_count
         if slot_count == 0 then return end
         for _ = 1, math.min(WATCHDOG_SLOTS_PER_TICK, slot_count) do
+            inspected_slots = inspected_slots + 1
             local i = _watchdog_slot_cursor
             if i > slot_count then i = 1 end
             _watchdog_slot_cursor = (i % slot_count) + 1
+            local slot_started = os.clock()
             pcall(function()
                 local slot = slots[i]
                 if not slot or not is_live(slot) then return end
 
                 local csr = slot:Get("CollectibleSlotRoot")
                 if not csr then return end
-                if slot_has_held_trophy(csr) then return end
+                -- The grab hooks already record held slots. Polling every
+                -- GrabComponent here cost 136ms in one watchdog tick.
+                if _taken_trophy_slots[csr:ToHex()] then return end
 
                 -- Fast path: a slot healed on a previous tick stays healed as long
                 -- as its physical actor is still alive — skip all the re-apply work.
-                local hkey = tostring(csr)
+                local hkey = csr:ToHex()
                 if _slot_healed[hkey] then
                     local sa0 = nil
                     pcall(function() sa0 = csr:Get("SpawnedActor") end)
@@ -786,9 +854,6 @@ local function heal_trophy_visibility_once()
                     end
                     _slot_healed[hkey] = nil   -- actor gone → re-heal below
                 end
-
-                -- Keep slot visible in wall UI
-                pcall(function() slot:Call("ShowSlot") end)
 
                 -- Keep entry physical (never holo)
                 local entry = csr:Get("m_slotEntry")
@@ -804,7 +869,10 @@ local function heal_trophy_visibility_once()
                 -- Validate spawned actor
                 local sa = nil
                 pcall(function() sa = csr:Get("SpawnedActor") end)
+                if sa and _held_trophy_actors[sa:ToHex()] then return end
                 if not sa or not is_live(sa) then
+                    -- Rebuild the wall UI only when its actor is actually gone.
+                    pcall(function() slot:Call("ShowSlot") end)
                     -- SetupWithCollectibleEntry spawns asynchronously. Wait for it
                     -- before retrying, or each watchdog tick starts another spawn.
                     if entry and is_live(entry) and respawn < MAX_RESPAWN_PER_TICK
@@ -820,6 +888,7 @@ local function heal_trophy_visibility_once()
                 local cls = ""
                 pcall(function() cls = sa:GetClass():GetName() end)
                 if cls ~= "" and cls:match("Holo") and entry and is_live(entry) then
+                    pcall(function() slot:Call("ShowSlot") end)
                     if respawn < MAX_RESPAWN_PER_TICK
                         and os.time() >= (_slot_respawn_retry_after[hkey] or 0) then
                         pcall(function() csr:Call("DestroyPreviousCollectible") end)
@@ -830,14 +899,24 @@ local function heal_trophy_visibility_once()
                     return
                 end
 
-                -- Enforce actor visibility + collision for grab/interaction
-                pcall(function() sa:Call("SetActorHiddenInGame", false) end)
-                pcall(function() sa:Call("SetActorEnableCollision", true) end)
-                pcall(function() sa:Set("bHidden", false) end)
+                -- A settled physical actor needs no repeated native setters.
+                pcall(function()
+                    if sa:Get("bHidden") == true then
+                        sa:Call("SetActorHiddenInGame", false)
+                        sa:Set("bHidden", false)
+                    end
+                end)
+                pcall(function()
+                    if sa:Call("GetActorEnableCollision") == false then
+                        sa:Call("SetActorEnableCollision", true)
+                    end
+                end)
 
                 pcall(function()
                     local gc = sa:Get("GrabComponent")
-                    if gc then gc:Set("IsLocked", false) end
+                    if gc and gc:Get("IsLocked") == true then
+                        gc:Set("IsLocked", false)
+                    end
                 end)
 
                 -- Physical, visible, collidable → mark healed so subsequent ticks
@@ -846,10 +925,11 @@ local function heal_trophy_visibility_once()
                 _slot_respawn_retry_after[hkey] = nil
                 healed = healed + 1
             end)
+            timing.body = timing.body + (os.clock() - slot_started) * 1000
         end
     end)
 
-    return healed, respawn
+    return healed, respawn, timing, inspected_slots, total_slots
 end
 
 -- The Blueprint schedules destruction after a wall item is grabbed. Keep the
@@ -874,21 +954,38 @@ end
 local WD_FAST_MS = 1000    -- one async respawn per tick while healing a backlog
 local WD_SLOW_MS = 500     -- three slots per tick; full wall checked in about 5s
 local function watchdog_tick()
-    if _G._MAXALL_GEN ~= MY_GEN then return end   -- superseded by reload -> stop
+    if _G._MAXALL_GEN ~= MY_GEN then trophyWatchdogStarted = false; return end
     local nextMs = WD_SLOW_MS
     -- A cached wall is safe to inspect even while a table is active. Calling
     -- FindFirstOf(GFO_PlayTable) to decide whether to skip cost 350+ ms every
     -- five seconds in the hub; the bounded wall work costs only a few ms.
     local t0 = os.clock()
-    local healed, respawn = heal_trophy_visibility_once()
+    local healed, respawn, timing, inspected, total = heal_trophy_visibility_once()
     local dt = (os.clock() - t0) * 1000.0
     perf.watchdog_runs = perf.watchdog_runs + 1
     perf.watchdog_ms_total = perf.watchdog_ms_total + dt
     if dt > perf.watchdog_ms_max then perf.watchdog_ms_max = dt end
-    if dt > 100 then Log(TAG .. ": slow trophy watchdog " .. string.format("%.2f", dt) .. "ms") end
+    if dt > 50 then
+        Log(TAG .. string.format(": watchdog %.2fms wall=%.2f slots=%.2f held=%.2f body=%.2f",
+            dt, timing.wall, timing.slots, timing.held, timing.body))
+    end
     if respawn >= MAX_RESPAWN_PER_TICK then
+        watchdog_clean_slots = 0
+        watchdog_last_respawn_at = os.time()
         nextMs = WD_FAST_MS
         Log(TAG .. ": Trophy heal burst respawned=" .. respawn .. " dt_ms=" .. string.format("%.2f", dt))
+    else
+        watchdog_clean_slots = watchdog_clean_slots + inspected
+    end
+    if total > 0 and watchdog_clean_slots >= total then
+        trophyWatchdogStarted = false
+        watchdog_clean_slots = 0
+        local remaining = RESPAWN_SETTLE_SECONDS + 1 - (os.time() - watchdog_last_respawn_at)
+        if watchdog_last_respawn_at > 0 and remaining > 0 and request_trophy_maintenance then
+            request_trophy_maintenance(remaining * 1000)
+        end
+        Log(TAG .. ": Trophy wall settled; waiting for wall/grab event")
+        return
     end
     ExecuteWithDelay(nextMs, watchdog_tick)
 end
@@ -896,8 +993,21 @@ end
 local function start_trophy_watchdog()
     if trophyWatchdogStarted then return end
     trophyWatchdogStarted = true
+    watchdog_clean_slots = 0
     Log(TAG .. ": Starting trophy watchdog (adaptive: fast-heal backlog, slow maintenance)")
     ExecuteWithDelay(WD_SLOW_MS, watchdog_tick)
+end
+
+local trophy_maintenance_pending = false
+request_trophy_maintenance = function(delay_ms)
+    if trophy_maintenance_pending then return end
+    trophy_maintenance_pending = true
+    ExecuteWithDelay(delay_ms or 1500, function()
+        trophy_maintenance_pending = false
+        if _G._MAXALL_GEN ~= MY_GEN or not trophyMapReady then return end
+        start_trophy_sweep()
+        start_trophy_watchdog()
+    end)
 end
 
 -- ============================================================================
@@ -919,7 +1029,7 @@ end)
 
 local function verified_native_entry(addr)
     if not addr or addr == 0 then return false end
-    local ok, insn = pcall(function() return ReadU32(addr) end)
+    local ok, insn = pcall(function() return MemReadU32(addr) end)
     if not ok or type(insn) ~= "number" then return false end
     -- Only patch a recognizable AArch64 function entry. Profile RVAs from an
     -- older game build now point into unrelated functions.
@@ -928,16 +1038,62 @@ local function verified_native_entry(addr)
         or insn == 0xD503233F                -- paciasp
 end
 
--- PATCH 1b: BINARY PATCH IsHologram real impl → always return false
--- Overwrite the first two instructions with MOV W0,#0; RET so ALL callers
--- (native C++, Blueprint, exec thunk) see IsHologram=false.
+-- Follow the live UFunction's exec thunk to its bool implementation. The
+-- thunk stores the callee's low return bit into the reflected ReturnValue;
+-- this identifies the call without relying on a libUnreal RVA from an old APK.
 pcall(function()
-    Log(TAG .. ": Native IsHologram patch skipped: current build has no verified symbol")
+    local func = StaticFindObject(
+        "/Script/PinballFX_VR.PFXAchievementsManager.IsHologramByCollectibleEntry")
+    if not func or not UFunctionMethods or not UFunctionMethods.GetNativeFunc then
+        Log(TAG .. ": native hologram implementation pending (UFunction unavailable)")
+        return
+    end
+    local thunk = PtrToInt(UFunctionMethods.GetNativeFunc(func))
+    local base = (_G.PFXCore and _G.PFXCore.base and _G.PFXCore.base()) or 0
+    if type(thunk) ~= "number" or thunk < base or base < 0x1000 then return end
+    local target, matches = nil, 0
+    for off = 0, 0x100, 4 do
+        local call = MemReadU32(thunk + off)
+        if (call & 0xFC000000) == 0x94000000
+            and MemReadU32(thunk + off + 4) == 0x12000008
+            and MemReadU32(thunk + off + 8) == 0x39000268 then
+            local imm = call & 0x03FFFFFF
+            if imm >= 0x02000000 then imm = imm - 0x04000000 end
+            local candidate = thunk + off + imm * 4
+            if candidate >= base and candidate < base + 0x8000000
+                and verified_native_entry(candidate) then
+                target, matches = candidate, matches + 1
+            end
+        end
+    end
+    if matches ~= 1 then
+        Log(TAG .. ": native hologram implementation unresolved (validated candidates=" .. matches .. ")")
+        return
+    end
+    state.holo_native_hook = RegisterNativeHookAt(IntToPtr(target),
+        "PFX_IsHologramByCollectibleEntry_native", nil,
+        function() return false end, "pp")
+    Log(TAG .. string.format(": native hologram return hook=%s at +0x%X",
+        tostring(state.holo_native_hook), target - base))
 end)
 
 -- PATCH 2: BINARY PATCH IsAchievementUnlocked → always return true
 pcall(function()
-    Log(TAG .. ": Native IsAchievementUnlocked patch skipped: current build has no verified symbol")
+    -- IDA: the native implementation reads the manager's local TMap and
+    -- returns its unlocked byte. Blueprint callers may go through the
+    -- ProcessEvent hook below, but native C++ callers reach this function
+    -- directly. Preserve the original map read and override only its return.
+    local base = (_G.PFXCore and _G.PFXCore.base and _G.PFXCore.base()) or 0
+    local addr = base + 0x60A33F8
+    if base > 0x1000 and MemReadU32(addr) == 0xB9407008
+        and MemReadU32(addr + 4) == 0xB9409C09 then
+        local hooked = RegisterNativeHookAt(IntToPtr(addr),
+            "PFX_IsAchievementUnlocked_local", nil,
+            function() return true end, "pi")
+        Log(TAG .. ": native local achievement read → unlocked: " .. tostring(hooked))
+    else
+        Log(TAG .. ": native local achievement read skipped (build signature changed)")
+    end
 end)
 
 -- HOOK 2: IsAchievementUnlocked → always true
@@ -1011,42 +1167,89 @@ end)
 -- ============================================================================
 local save_profile
 local _all_entry_objects_cache = nil
-local function all_entry_objects()
-    if _all_entry_objects_cache then return _all_entry_objects_cache end
-    -- Include every PFXCollectibleEntry subclass in one GUObjectArray walk.
-    -- Both unlock and brand-new passes reuse this snapshot, while each use
-    -- still validates that the individual object remains live.
-    local entries = FindAllOf("PFXCollectibleEntry", true)
-    if entries and #entries > 0 then
-        _all_entry_objects_cache = entries
-        local trophies = {}
-        for _, entry in ipairs(entries) do
-            pcall(function()
-                if entry:GetClass():GetName() == "PFXCollectibleEntry_Trophie" then
-                    trophies[#trophies + 1] = entry
-                end
-            end)
-        end
-        _trophy_entry_cache = trophies
-        Log(TAG .. ": collectible cache: " .. #entries .. " entries across all subclasses")
+local _entry_scan_waiters = nil
+local function all_entry_objects_async(done)
+    if _all_entry_objects_cache then done(_all_entry_objects_cache); return end
+    if _entry_scan_waiters then
+        _entry_scan_waiters[#_entry_scan_waiters + 1] = done
+        return
     end
-    return entries or {}
+    _entry_scan_waiters = { done }
+    local entries, cursor = {}, 0
+    local function finish()
+        local trophies = {}
+        local index = 1
+        local function classify()
+            if _G._MAXALL_GEN ~= MY_GEN then return end
+            for _ = 1, 24 do
+                if index > #entries then break end
+                local entry = entries[index]
+                pcall(function()
+                    if entry:GetClass():GetName() == "PFXCollectibleEntry_Trophie" then
+                        trophies[#trophies + 1] = entry
+                    end
+                end)
+                index = index + 1
+            end
+            if index <= #entries then ExecuteWithDelay(16, classify); return end
+            if #entries > 0 then _all_entry_objects_cache = entries end
+            _trophy_entry_cache = trophies
+            Log(TAG .. ": collectible cache: " .. #entries .. " entries across all subclasses")
+            local waiters = _entry_scan_waiters
+            _entry_scan_waiters = nil
+            for _, callback in ipairs(waiters or {}) do pcall(callback, entries) end
+        end
+        ExecuteWithDelay(16, classify)
+    end
+    local function step()
+        if _G._MAXALL_GEN ~= MY_GEN then return end
+        if FindAllOfSlice then
+            local part = FindAllOfSlice("PFXCollectibleEntry", cursor, 512, true)
+            for _, entry in ipairs(part.items or {}) do entries[#entries + 1] = entry end
+            cursor = part.next
+            if part.done then finish() else ExecuteWithDelay(16, step) end
+        else
+            entries = FindAllOf("PFXCollectibleEntry", true) or {}
+            finish()
+        end
+    end
+    ExecuteWithDelay(16, step)
 end
 local function unlock_all_entries()
     local cm = find_live("BP_CollectiblesManager_C", "PFXCollectiblesManager")
     local ok_count, fail_count, cm_count = 0, 0, 0
+    local changed_count, already_count = 0, 0
     local entries, entryIndex = nil, 1
     local function tick()
         if _G._MAXALL_GEN ~= MY_GEN then return end
         if not entries then
-            pcall(function() entries = all_entry_objects() end)
-            entries = entries or {}
+            all_entry_objects_async(function(found)
+                -- Hub statues are visible immediately after load. Process
+                -- them first so their inventory rows do not spend the entire
+                -- catalog pass showing locks.
+                local statues, others = {}, {}
+                for _, candidate in ipairs(found) do
+                    local is_statue = false
+                    pcall(function()
+                        is_statue = candidate:GetClass():GetName() == "PFXCollectibleEntry_Statue"
+                    end)
+                    local target = is_statue and statues or others
+                    target[#target + 1] = candidate
+                end
+                for _, candidate in ipairs(others) do statues[#statues + 1] = candidate end
+                entries = statues
+                state.entries_total = #found
+                ExecuteWithDelay(16, tick)
+            end)
+            return
         end
         if entryIndex > #entries then
             state.entries_unlocked = ok_count
             state.entries_unlock_fail = fail_count
             state.entries_cm_unlock = cm_count
-            Log(TAG .. ": Entries: " .. ok_count .. " unlocked, " .. fail_count .. " fail, " .. cm_count .. " CM")
+            state.entries_scanned = #entries
+            state.entries_done = true
+            Log(TAG .. ": Entries: " .. ok_count .. " unlocked (" .. changed_count .. " changed, " .. already_count .. " already), " .. fail_count .. " fail, " .. cm_count .. " CM")
             pcall(save_profile)
             return
         end
@@ -1061,9 +1264,13 @@ local function unlock_all_entries()
                 if ud then
                     local unlocked = false
                     local checked = pcall(function() unlocked = entry:Call("IsUnlocked") == true end)
-                    if not checked or not unlocked then
+                    if checked and not unlocked then
                         local ok = pcall(function() entry:Call("SetUnlocked", true) end)
-                        if ok then changed = true else fail_count = fail_count + 1 end
+                        if ok then changed = true; changed_count = changed_count + 1; save_dirty = true else fail_count = fail_count + 1 end
+                    elseif checked and unlocked then
+                        already_count = already_count + 1
+                    elseif not checked then
+                        fail_count = fail_count + 1
                     end
                     if checked and unlocked or changed then ok_count = ok_count + 1 end
                 else
@@ -1073,11 +1280,13 @@ local function unlock_all_entries()
             end
             entryIndex = entryIndex + 1
             if (entryIndex - 1) % 50 == 0 then
-                pcall(save_profile)
+                state.entries_scanned = entryIndex - 1
                 Log(TAG .. ": Entries checkpoint " .. (entryIndex - 1) .. "/" .. #entries)
             end
         end
-        ExecuteWithDelay(changed and 250 or 50, tick)
+        -- One entry per tick keeps work bounded without leaving customization
+        -- locked for several minutes after the hub becomes playable.
+        ExecuteWithDelay(50, tick)
     end
     ExecuteWithDelay(250, tick)
 end
@@ -1089,20 +1298,10 @@ local function max_perks()
     local pm = find_live("BP_PerkManager_C", "PFXPerkManager")
     if not pm then add_error("PerkManager NOT FOUND"); return end
 
-    -- Try native cheat first (covers ALL tables + ALL perk types correctly)
+    -- Read each current level first. The native all-at-once cheat rewrites
+    -- already-maxed perks and produces a large startup spike.
     local cheat_ok = false
-    pcall(function()
-        -- The class is absent in release builds. One indexed lookup is enough;
-        -- find_live's full FindAllOf fallback scanned every UObject again.
-        local cm = FindFirstOf("PFXCheatManager")
-        if cm then
-            cm:Call("PFXDebug_TablePerkMaxAll")
-            cheat_ok = true
-            Log(TAG .. ": Perks: PFXDebug_TablePerkMaxAll() called via CheatManager")
-        end
-    end)
-
-    -- Fallback: manual loop — perkType 0-8 (type 0 was previously missed!)
+    -- Manual loop — perkType 0-8 (type 0 was previously missed!)
     local table_ids = {}
     local pres = _G.PFX_Preservation
     if pres and pres.get_tables then
@@ -1134,10 +1333,20 @@ local function max_perks()
             if table_index > #table_ids then break end
             local table_id = table_ids[table_index]
             local current_type = perk_type
-            local ok = pcall(function()
-                pm:Call("SetPerkLevelOnTable", table_id, current_type, 10, true)
+            local read_ok, level = pcall(function()
+                return pm:Call("GetPerkLevelOnTable", table_id, current_type)
             end)
-            if ok then ok_count = ok_count + 1 else fail_count = fail_count + 1 end
+            if read_ok and type(level) == "number" and level >= 10 then
+                ok_count = ok_count + 1
+            elseif read_ok and type(level) == "number" then
+                local ok = pcall(function()
+                    pm:Call("SetPerkLevelOnTable", table_id, current_type, 10, true)
+                end)
+                if ok then ok_count = ok_count + 1; save_dirty = true
+                else fail_count = fail_count + 1 end
+            else
+                fail_count = fail_count + 1
+            end
             perk_type = perk_type + 1
             if perk_type > 8 then
                 perk_type = 0
@@ -1171,8 +1380,11 @@ local function max_save_data()
         local count = 0
         mmap:ForEach(function(key, val)
             pcall(function()
-                val.Level = 5
-                val.HitCountProgressToNext = 0
+                if (tonumber(val.Level) or 0) < 5 then
+                    val.Level = 5
+                    val.HitCountProgressToNext = 0
+                    save_dirty = true
+                end
                 count = count + 1
             end)
         end)
@@ -1186,9 +1398,15 @@ local function max_save_data()
         local count = 0
         tmap:ForEach(function(key, val)
             pcall(function()
-                val.ReceivedTableProgressLevel = 7
-                val.ReceivedTableXp = 99999
-                val.SeenTableXp = 99999
+                if (tonumber(val.ReceivedTableProgressLevel) or 0) < 7 then
+                    val.ReceivedTableProgressLevel = 7; save_dirty = true
+                end
+                if (tonumber(val.ReceivedTableXp) or 0) < 99999 then
+                    val.ReceivedTableXp = 99999; save_dirty = true
+                end
+                if (tonumber(val.SeenTableXp) or 0) < 99999 then
+                    val.SeenTableXp = 99999; save_dirty = true
+                end
                 count = count + 1
             end)
         end)
@@ -1202,8 +1420,12 @@ local function max_save_data()
         local count = 0
         amap:ForEach(function(key, val)
             pcall(function()
-                val.m_IsUnlocked = true
-                val.m_AchievementProgress = 9999
+                if val.m_IsUnlocked ~= true then
+                    val.m_IsUnlocked = true; save_dirty = true
+                end
+                if (tonumber(val.m_AchievementProgress) or 0) < 9999 then
+                    val.m_AchievementProgress = 9999; save_dirty = true
+                end
                 count = count + 1
             end)
         end)
@@ -1216,21 +1438,32 @@ local function max_save_data()
     -- Phase 6b re-confirms all entries and sets LastSeenLeagueMapLevel.
     pcall(function()
         local cp = profile.ChampionshipProgress
-        pcall(function() cp:CopyFrom({LastSeenTotalTrophyGained = 9999}) end)
+        pcall(function()
+            if (tonumber(cp.LastSeenTotalTrophyGained) or 0) < 9999 then
+                cp:CopyFrom({LastSeenTotalTrophyGained = 9999})
+                save_dirty = true
+            end
+        end)
 
         local lmap = cp.LeagueProgress
         local leagueCount = 0
         local matchCount = 0
         lmap:ForEach(function(lKey, lVal)
             pcall(function()
-                lVal.LastSeenLeagueMapLevel = 99
+                if (tonumber(lVal.LastSeenLeagueMapLevel) or 0) < 99 then
+                    lVal.LastSeenLeagueMapLevel = 99; save_dirty = true
+                end
                 leagueCount = leagueCount + 1
                 pcall(function()
                     local mmap = lVal.MatchProgress
                     mmap:ForEach(function(mKey, mVal)
                         pcall(function()
-                            mVal.progress = 3
-                            mVal.Score = 999999999
+                            if (tonumber(mVal.progress) or 0) < 3 then
+                                mVal.progress = 3; save_dirty = true
+                            end
+                            if (tonumber(mVal.Score) or 0) < 999999999 then
+                                mVal.Score = 999999999; save_dirty = true
+                            end
                             matchCount = matchCount + 1
                         end)
                     end)
@@ -1276,6 +1509,18 @@ local function max_benefits()
         local count = #live_bl
 
         if not selecting and index > count then
+            if total_added == 0 then
+                local selected_now = nil
+                pcall(function() selected_now = chm:Call("GetSelectedBenefits") end)
+                local selection_ok, complete = pcall(function()
+                    return selected_now and #selected_now >= count
+                end)
+                if selection_ok and complete then
+                    state.benefits_set = 0
+                    Log(TAG .. ": Benefits already maxed and selected; no writes")
+                    return
+                end
+            end
             selecting, index = true, 1
             Log(TAG .. ": Benefits: selecting " .. count .. " types")
         end
@@ -1319,7 +1564,7 @@ local function max_benefits()
             end
             if remaining > 0 then
                 local ok = pcall(function() chm:Call("AddBenefit", benefit, false) end)
-                if ok then total_added = total_added + 1 end
+                if ok then total_added = total_added + 1; save_dirty = true end
                 remaining = remaining - 1
             else
                 index, remaining = index + 1, nil
@@ -1341,8 +1586,8 @@ local function clear_brandnew()
     local function tick()
         if _G._MAXALL_GEN ~= MY_GEN then return end
         if not entries then
-            pcall(function() entries = all_entry_objects() end)
-            entries = entries or {}
+            all_entry_objects_async(function(found) entries = found; ExecuteWithDelay(16, tick) end)
+            return
         end
         if entryIndex > #entries then
             _brandnew_active, _brandnew_done = false, true
@@ -1362,14 +1607,13 @@ local function clear_brandnew()
                 if ud and cd then
                     local is_new = false
                     local checked = pcall(function() is_new = entry:Call("IsBrandNewUnlock") == true end)
-                    if not checked or is_new then
-                        pcall(function() entry:Call("SetBrandNewUnlock", false); bn_count = bn_count + 1; changed = true end)
+                    if checked and is_new then
+                        pcall(function() entry:Call("SetBrandNewUnlock", false); bn_count = bn_count + 1; changed = true; save_dirty = true end)
                     end
                 end
             end
             entryIndex = entryIndex + 1
             if (entryIndex - 1) % 50 == 0 then
-                pcall(save_profile)
                 Log(TAG .. ": BrandNew checkpoint " .. (entryIndex - 1) .. "/" .. #entries)
             end
         end
@@ -1401,12 +1645,14 @@ local function mark_trophies_seen()
                 end)
                 if read_ok and already == true then
                     seen_count = seen_count + 1
-                else
+                elseif read_ok then
                     local write_ok = pcall(function()
                         am:Call("SetTrophyBeenSeen", id, true)
                     end)
-                    if write_ok then seen_count = seen_count + 1; changed = changed + 1
+                    if write_ok then seen_count = seen_count + 1; changed = changed + 1; save_dirty = true
                     else failed = failed + 1 end
+                else
+                    failed = failed + 1
                 end
             end
         end
@@ -1495,6 +1741,7 @@ local function run_championship_batch()
 
     local total_matches = 0
     local added_matches = 0
+    local changed_matches = 0
     local fail_matches  = 0
     local no_lp_count   = 0  -- matches whose league had no save entry
     local add_unavailable = false
@@ -1506,11 +1753,6 @@ local function run_championship_batch()
         local leagueID = nil
         pcall(function() leagueID = league:Get("ID") end)
 
-        -- Update league last-seen map level (this call is safe — no delegate storms)
-        if leagueID then
-            pcall(function() chm:Call("SetLeagueLastSeenMapLevelToCurrent", leagueID) end)
-        end
-
         -- Find the corresponding LeagueProgress entry in save data
         local lVal = nil
         if leagueID then
@@ -1520,7 +1762,12 @@ local function run_championship_batch()
             end)
         end
         if lVal then
-            pcall(function() lVal.LastSeenLeagueMapLevel = 99 end)
+            pcall(function()
+                if (tonumber(lVal.LastSeenLeagueMapLevel) or 0) < 99 then
+                    lVal.LastSeenLeagueMapLevel = 99
+                    save_dirty = true
+                end
+            end)
         end
 
         -- Iterate all rounds → all matches
@@ -1558,6 +1805,7 @@ local function run_championship_batch()
                     end)
                 if ok and added then
                     added_matches = added_matches + 1
+                    save_dirty = true
                     if matchTag then savedMatchByTag[matchTag] = true end
                 else
                     fail_matches = fail_matches + 1
@@ -1582,26 +1830,36 @@ local function run_championship_batch()
     -- (covers entries already in the TMap before our Add calls)
     leagueProgressMap:ForEach(function(_, lVal)
         pcall(function()
-            lVal.LastSeenLeagueMapLevel = 99
+            if (tonumber(lVal.LastSeenLeagueMapLevel) or 0) < 99 then
+                lVal.LastSeenLeagueMapLevel = 99; save_dirty = true
+            end
             local mmap = lVal.MatchProgress
             if not mmap then return end
             mmap:ForEach(function(_, mVal)
                 pcall(function()
-                    mVal.progress = 3
-                    mVal.Score    = 999999999
+                    local changed = false
+                    if (tonumber(mVal.progress) or 0) < 3 then
+                        mVal.progress = 3; changed = true
+                    end
+                    if (tonumber(mVal.Score) or 0) < 999999999 then
+                        mVal.Score = 999999999; changed = true
+                    end
+                    if changed then changed_matches = changed_matches + 1; save_dirty = true end
                 end)
             end)
         end)
     end)
 
-    pcall(function() chm:Call("SetLastSeenTotalTrophyGainedToCurrent") end)
+    if save_dirty then
+        pcall(function() chm:Call("SetLastSeenTotalTrophyGainedToCurrent") end)
+    end
 
     state.champ_set   = added_matches
     state.champ_total = #leagues
     state.champ_attempted = true
     state.champ_done  = (fail_matches == 0 and no_lp_count == 0)
     Log(TAG .. ": Championship batch: " .. total_matches .. " matches found, "
-        .. added_matches .. " added, " .. fail_matches .. " failed, "
+        .. added_matches .. " added, " .. changed_matches .. " updated, " .. fail_matches .. " failed, "
         .. no_lp_count .. " no-save-entry, " .. #leagues .. " leagues")
 end
 
@@ -1609,12 +1867,19 @@ end
 -- PHASE 7: SAVE PROFILE
 -- ============================================================================
 save_profile = function()
+    if not save_dirty then
+        state.saved = true
+        return true
+    end
     local pm = find_live("BP_PerkManager_C", "PFXPerkManager")
     if pm then
-        pcall(function() pm:Call("SetPerkLevelOnTable", 91, 1, 10, false) end)
-        state.saved = true
-        Log(TAG .. ": Profile saved via perk system")
-        return true
+        local ok = pcall(function() pm:Call("SetPerkLevelOnTable", 91, 1, 10, false) end)
+        if ok then
+            save_dirty = false
+            state.saved = true
+            Log(TAG .. ": Profile saved via perk system")
+            return true
+        end
     end
     add_error("Could not save")
     return false
@@ -1689,12 +1954,18 @@ local allDone = false
 local pollCount = 0
 local main_poll_handle = nil
 local first_reflection_at = os.time() + 20
+local next_wall_probe_at = 0
 
 main_poll_handle = LoopAsync(5000, function()
     if _G._MAXALL_GEN ~= MY_GEN then return true end
     -- Startup races native UObject construction for roughly the first 15 s
     -- after mods load. Do no reflected reads until the hub has settled.
     if os.time() < first_reflection_at then return false end
+    -- The TrophyWall does not exist while a table is active. Avoid walking the
+    -- slot registry every five seconds until the hub constructs it again.
+    if not initDone and not _hub_wall_cache and os.time() < next_wall_probe_at then
+        return false
+    end
     if pollCount < 10 or (pollCount % 6 == 0) then
         Log(TAG .. ": DIAG: LoopAsync tick #" .. pollCount .. " — initDone=" .. tostring(initDone) .. " allDone=" .. tostring(allDone))
     end
@@ -1722,6 +1993,7 @@ main_poll_handle = LoopAsync(5000, function()
         if tw and is_live(tw) then
             pcall(function() local slots = tw:Get("TrophySlots"); wallCount = slots and #slots or 0 end)
         end
+        if wallCount == 0 then next_wall_probe_at = os.time() + 30 end
         local slotCount = count_registered_slots()
         if wallCount >= 30 and slotCount >= 100 and slotCount == previousSlotCount then
             initialReadyPolls = initialReadyPolls + 1
@@ -1745,6 +2017,10 @@ main_poll_handle = LoopAsync(5000, function()
 
     -- Phase B: Trophy fix (needs slots >= 100 AND trophy wall present)
     if not trophyDataDone then
+        if not _trophy_entry_cache then
+            all_entry_objects_async(function() end)
+            return false
+        end
         local slotCount = count_registered_slots()
         if slotCount < 100 then
             Log(TAG .. ": Poll #" .. pollCount .. " — waiting for slots (" .. slotCount .. "/100)")
@@ -1865,7 +2141,6 @@ main_poll_handle = LoopAsync(5000, function()
             -- be fully initialized, giving zero-crash coverage.
             if state.brandnew_cleared < 900 then
                 pcall(clear_brandnew)
-                pcall(save_profile)
             end
             -- Start background trophy sweep for ongoing grab/place protection
             pcall(start_trophy_sweep)
@@ -1907,6 +2182,12 @@ main_poll_handle = LoopAsync(5000, function()
         pcall(save_profile)
     end
 
+    -- The entry unlock and brand-new passes run in delayed slices. Do not
+    -- report completion while customization content is still locked.
+    if not state.entries_done or not _brandnew_done then
+        return false
+    end
+
     allDone = true
     Log(TAG .. ": === All phases complete (v24) ===")
     if main_poll_handle then pcall(function() CancelDelayedAction(main_poll_handle) end) end
@@ -1924,7 +2205,7 @@ pcall(function()
         return string.format(
             "%s v24: holo=%s holoNat=%s achi=%s restore=%s change=%s E=%d/%d CM=%d P=%d/%d M=%d T=%d A=%d"
             .. " BN=%d TS=%d L=%d MPS=%d BEN=%d S=%s TInit=%d THook=%d TResp=%d TSweep=%d TActors=%d TMap=%s"
-            .. " slots=%d polls=%d/%d done=%s/%s champ=%d/%s Err=%d",
+            .. " slots=%d polls=%d/%d done=%s/%s entries=%d/%d/%s brandnew=%s champ=%d/%s Err=%d",
             TAG,
             tostring(state.holo_hook),
             tostring(state.holo_native_hook),
@@ -1943,6 +2224,8 @@ pcall(function()
             actorCount, tostring(trophyMapReady),
             slotCount, pollCount, MAX_POLLS,
             tostring(initDone), tostring(trophyDataDone),
+            state.entries_scanned, state.entries_total, tostring(state.entries_done),
+            tostring(_brandnew_done),
             state.champ_set, tostring(state.champ_done),
             #state.errors
         )

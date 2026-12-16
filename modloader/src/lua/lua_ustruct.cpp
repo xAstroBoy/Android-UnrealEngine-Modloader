@@ -963,9 +963,14 @@ namespace lua_ustruct
             return result; },
 
                                      // ── __index for dynamic field access: struct.X, struct.Y, etc. ──
-                                     sol::meta_function::index, [](sol::this_state ts, LuaUStruct &self, const std::string &key) -> sol::object
+                                     sol::meta_function::index, [](sol::this_state ts, sol::object receiver, const std::string &key) -> sol::object
                                      {
             sol::state_view lua(ts);
+            // A stale/nil receiver can reach __index during a hot reload or
+            // while a reflected temporary is being collected. Let Lua report
+            // nil instead of asking sol to dereference null userdata.
+            if (!receiver.is<LuaUStruct>()) return sol::nil;
+            LuaUStruct &self = receiver.as<LuaUStruct&>();
             if (!self.data || !self.ustruct) return sol::nil;
 
             const auto* fi = find_field(self.ustruct, key);

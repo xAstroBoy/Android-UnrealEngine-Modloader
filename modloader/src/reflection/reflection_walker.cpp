@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cctype>
 #include <atomic>
+#include <chrono>
 #include <ctime>
 
 namespace reflection
@@ -189,7 +190,7 @@ namespace reflection
         // model spawn). During a Randomizer enemy-spawn storm that fires hundreds
         // of times a second → the maps parse thrashes the game thread. The map
         // only changes when the game mmaps a new region (rare), so refreshing at
-        // most ~5×/sec keeps pointer-validation fresh with no perceptible
+        // most once per second keeps pointer-validation fresh without startup thrash;
         // staleness. Callers that truly need an immediate rebuild use
         // build_memory_map() directly (walk_all()).
         static std::atomic<long long> s_last_ms{0};
@@ -197,8 +198,8 @@ namespace reflection
         clock_gettime(CLOCK_MONOTONIC, &ts);
         long long now_ms = (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
         long long last = s_last_ms.load(std::memory_order_relaxed);
-        if (last != 0 && now_ms - last < 200)
-            return;                       // refreshed <200 ms ago — skip the parse
+        if (last != 0 && now_ms - last < 1000)
+            return;
         s_last_ms.store(now_ms, std::memory_order_relaxed);
         build_memory_map();
     }
@@ -247,16 +248,13 @@ namespace reflection
         // AFTER our last snapshot (level stream / new UObject chunk). Rebuild at most once
         // per few consultations and recheck, so we (a) don't blind ourselves to late
         // allocations and (b) don't hammer /proc/self/maps on every bad pointer.
-        static uint32_t s_calls = 0;
-        static uint32_t s_last_rebuild = 0;
-        ++s_calls;
-        if (s_calls - s_last_rebuild >= 8)
-        {
-            s_last_rebuild = s_calls;
-            build_memory_map();
-            return in_ranges();
-        }
-        return false;
+        // A bad pointer may miss on every lookup during world loading. The old
+        // every-eight-misses policy reparsed thousands of mappings hundreds of
+        // times per second and stalled the game thread. Share the time throttle
+        // with explicit class rebuilds. A fresh mapping becomes visible within
+        // 200 ms while repeated invalid pointers stay cheap.
+        refresh_memory_map();
+        return in_ranges();
     }
 
     // ═══ FName resolution ═══════════════════════════════════════════════════
@@ -369,26 +367,26 @@ namespace reflection
 
             // Determine the byte limit for this block
             // For the last (current) block, use CurrentByte
-            // For earlier blocks, we walk until we hit an invalid entry or a
-            // reasonable upper bound. FNamePool blocks are typically 64KB or 128KB.
-            // We use a safe cap of 256KB per block.
+            // FName entry indices reserve FNAME_BLOCK_BITS bits for offsets
+            // measured in FNAME_STRIDE units. The physical block is therefore
+            // exactly 2^bits * stride bytes. A 256 KiB cap walked past the
+            // 128 KiB PFX block and crashed on the first FName reverse lookup.
+            const int32_t block_bytes = (1 << ue::FNAME_BLOCK_BITS) * ue::FNAME_STRIDE;
             int32_t byte_limit;
             if (blk == current_block)
             {
-                byte_limit = current_byte;
+                byte_limit = std::clamp(current_byte, 0, block_bytes);
             }
             else
             {
-                // For non-current blocks, walk until we find entries with 0 length
-                // Use a generous cap — FNamePool blocks can be up to 256KB
-                byte_limit = 256 * 1024;
+                byte_limit = block_bytes;
             }
 
             int32_t byte_pos = 0;
             int consecutive_empty = 0;
             const int MAX_CONSECUTIVE_EMPTY = 4; // 4 consecutive zero-length entries = end of block
 
-            while (byte_pos < byte_limit)
+            while (byte_pos + static_cast<int32_t>(ue::FNAMENTRY_HEADER_SIZE) <= byte_limit)
             {
                 uintptr_t entry_addr = block_ptr + byte_pos;
                 if (!is_readable_ptr(reinterpret_cast<const void *>(entry_addr)))
@@ -417,6 +415,8 @@ namespace reflection
                 // Read the string — check full range is readable first
                 int char_size = is_wide ? 2 : 1;
                 int raw_size = ue::FNAMENTRY_HEADER_SIZE + length * char_size;
+                if (raw_size > byte_limit - byte_pos)
+                    break;
                 if (!is_readable_ptr(reinterpret_cast<const void *>(entry_addr + raw_size - 1)))
                     break; // End of readable memory in this block
 
@@ -454,10 +454,21 @@ namespace reflection
     }
 
     // ═══ FName reverse lookup (string → comparison index) ═══════════════════
-    // Uses the block walker to build a full cache on first miss, then O(1) lookups.
-    static std::unordered_map<std::string, int32_t> s_fname_reverse_cache;
+    // Keep only a fixed-size hash and index for each pool entry. Retaining a
+    // std::string key in an unordered_map duplicates the whole FNamePool and
+    // adds a node allocation per name, which can cost many MB in large games.
+    // The final fname_to_string check keeps collisions exact.
+    struct FNameReverseEntry { uint64_t hash; int32_t index; };
+    static std::vector<FNameReverseEntry> s_fname_reverse_cache;
     static std::mutex s_fname_reverse_mutex;
     static bool s_fname_reverse_built = false;
+
+    static uint64_t fname_reverse_hash(const std::string &name)
+    {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : name) { h ^= c; h *= 1099511628211ULL; }
+        return h;
+    }
 
     // Build the full reverse cache by walking all FNamePool entries
     static void build_fname_reverse_cache()
@@ -467,31 +478,34 @@ namespace reflection
 
         logger::log_info("REFLECT", "Building FName reverse cache...");
         int count = 0;
-        walk_all_fnames([&](int32_t index, const std::string &name)
-                        {
-            s_fname_reverse_cache[name] = index;
-            count++; });
+        walk_all_fnames([&](int32_t index, const std::string &name) {
+            s_fname_reverse_cache.push_back({fname_reverse_hash(name), index});
+            count++;
+        });
+        std::sort(s_fname_reverse_cache.begin(), s_fname_reverse_cache.end(),
+                  [](const FNameReverseEntry &a, const FNameReverseEntry &b) {
+                      return a.hash < b.hash || (a.hash == b.hash && a.index > b.index);
+                  });
+        s_fname_reverse_cache.shrink_to_fit();
         s_fname_reverse_built = true;
-        logger::log_info("REFLECT", "FName reverse cache built: %d entries", count);
+        logger::log_info("REFLECT", "FName reverse cache built: %d entries, %zu KiB compact index",
+                         count, s_fname_reverse_cache.capacity() * sizeof(FNameReverseEntry) / 1024);
     }
 
     int32_t fname_string_to_index(const std::string &name)
     {
         std::lock_guard<std::mutex> lock(s_fname_reverse_mutex);
 
-        // Check cache first
-        auto it = s_fname_reverse_cache.find(name);
-        if (it != s_fname_reverse_cache.end())
-            return it->second;
-
-        // Build the full cache on first miss
+        // Build the compact index on first lookup.
         if (!s_fname_reverse_built)
-        {
             build_fname_reverse_cache();
-            auto it2 = s_fname_reverse_cache.find(name);
-            if (it2 != s_fname_reverse_cache.end())
-                return it2->second;
-        }
+
+        const uint64_t hash = fname_reverse_hash(name);
+        auto it = std::lower_bound(s_fname_reverse_cache.begin(), s_fname_reverse_cache.end(), hash,
+            [](const FNameReverseEntry &entry, uint64_t key) { return entry.hash < key; });
+        for (; it != s_fname_reverse_cache.end() && it->hash == hash; ++it)
+            if (fname_to_string(it->index) == name)
+                return it->index;
 
         return 0; // Not found
     }
@@ -760,10 +774,19 @@ namespace reflection
         }
         case PropType::EnumProperty:
         {
-            ue::UEnum *inner = ue::read_field<ue::UEnum *>(prop, ue::fprop::ENUM_PROP_ENUM_OFF());
-            if (is_readable_ptr(inner))
-            {
-                return get_short_name(reinterpret_cast<const ue::UObject *>(inner));
+            // Some UE builds put the enum pointer at the adjacent layout
+            // offset. A readable pointer alone can point to a different field
+            // whose FName resolves to "None"; validate the UObject class.
+            const uint32_t configured = ue::fprop::ENUM_PROP_ENUM_OFF();
+            for (uint32_t off : {configured, uint32_t(0x78), uint32_t(0x80)}) {
+                ue::UEnum *inner = ue::read_field<ue::UEnum *>(prop, off);
+                if (!is_readable_ptr(inner)) continue;
+                ue::UClass *inner_class = ue::uobj_get_class(reinterpret_cast<ue::UObject *>(inner));
+                if (!is_readable_ptr(inner_class)) continue;
+                const std::string class_name = get_short_name(reinterpret_cast<ue::UObject *>(inner_class));
+                if (class_name != "Enum" && class_name != "UserDefinedEnum") continue;
+                std::string name = get_short_name(reinterpret_cast<const ue::UObject *>(inner));
+                if (!name.empty() && name != "None") return name;
             }
             return "";
         }
@@ -1410,12 +1433,53 @@ namespace reflection
         // untouched until the atomic swap at the end.
         Snapshot *fresh = new Snapshot();
 
-        // Publish `fresh` (even if empty on the early-return path below) and
-        // retire the old snapshot WITHOUT freeing it — readers may still hold
-        // pointers into it indefinitely.
+        // Publish only when the reflected type graph changed. A repeated bridge
+        // refresh used to retire a full copy of the same graph forever, which
+        // accumulated native heap even though no reader needed the duplicate.
+        // Changed snapshots still remain retired because readers can hold raw
+        // references into them.
         auto publish = [&]()
         {
-            s_retired.push_back(s_snap.load(std::memory_order_relaxed));
+            Snapshot *old = s_snap.load(std::memory_order_relaxed);
+            bool same = old && old->classes.size() == fresh->classes.size()
+                && old->structs.size() == fresh->structs.size()
+                && old->enums.size() == fresh->enums.size();
+            if (same)
+            {
+                for (size_t i = 0; i < fresh->classes.size() && same; ++i)
+                {
+                    same = old->classes[i].raw == fresh->classes[i].raw
+                        && old->classes[i].name == fresh->classes[i].name
+                        && old->classes[i].properties_size == fresh->classes[i].properties_size
+                        && old->classes[i].properties.size() == fresh->classes[i].properties.size()
+                        && old->classes[i].functions.size() == fresh->classes[i].functions.size();
+                    for (size_t j = 0; j < fresh->classes[i].properties.size() && same; ++j)
+                        same = old->classes[i].properties[j].raw == fresh->classes[i].properties[j].raw
+                            && old->classes[i].properties[j].offset == fresh->classes[i].properties[j].offset;
+                    for (size_t j = 0; j < fresh->classes[i].functions.size() && same; ++j)
+                        same = old->classes[i].functions[j].raw == fresh->classes[i].functions[j].raw;
+                }
+                for (size_t i = 0; i < fresh->structs.size() && same; ++i)
+                {
+                    same = old->structs[i].raw == fresh->structs[i].raw
+                        && old->structs[i].name == fresh->structs[i].name
+                        && old->structs[i].properties_size == fresh->structs[i].properties_size
+                        && old->structs[i].properties.size() == fresh->structs[i].properties.size();
+                    for (size_t j = 0; j < fresh->structs[i].properties.size() && same; ++j)
+                        same = old->structs[i].properties[j].raw == fresh->structs[i].properties[j].raw
+                            && old->structs[i].properties[j].offset == fresh->structs[i].properties[j].offset;
+                }
+                for (size_t i = 0; i < fresh->enums.size() && same; ++i)
+                    same = old->enums[i].raw == fresh->enums[i].raw
+                        && old->enums[i].name == fresh->enums[i].name
+                        && old->enums[i].values.size() == fresh->enums[i].values.size();
+            }
+            if (same)
+            {
+                delete fresh;
+                return;
+            }
+            s_retired.push_back(old);
             s_snap.store(fresh, std::memory_order_release);
         };
 
@@ -1745,6 +1809,29 @@ namespace reflection
                 return ci2->raw;
         }
 
+        // Runtime-loaded Blueprint classes are absent from the boot snapshot.
+        // Keep their GUObjectArray slot, not just the pointer: a slot check
+        // invalidates the entry after GC without rescanning the entire world.
+        static std::mutex runtime_class_mutex;
+        static std::unordered_map<std::string, std::pair<int32_t, ue::UClass *>> runtime_classes;
+        static std::unordered_map<std::string, std::pair<int32_t, std::chrono::steady_clock::time_point>> absent_classes;
+        const int32_t live_count = get_num_elements();
+        {
+            std::lock_guard<std::mutex> lock(runtime_class_mutex);
+            auto it = runtime_classes.find(name);
+            if (it != runtime_classes.end())
+            {
+                auto *live = get_object_at_index(it->second.first);
+                if (live == reinterpret_cast<ue::UObject *>(it->second.second))
+                    return it->second.second;
+                runtime_classes.erase(it);
+            }
+            auto absent = absent_classes.find(name);
+            if (absent != absent_classes.end() && absent->second.first == live_count &&
+                std::chrono::steady_clock::now() - absent->second.second < std::chrono::seconds(1))
+                return nullptr;
+        }
+
         // Fallback: scan GUObjectArray
         int32_t count = get_num_elements();
         for (int32_t i = 0; i < count; i++)
@@ -1757,7 +1844,21 @@ namespace reflection
 
             std::string obj_name = get_short_name(obj);
             if (type_name_matches(name, obj_name))
-                return reinterpret_cast<ue::UClass *>(obj);
+            {
+                auto *found = reinterpret_cast<ue::UClass *>(obj);
+                std::lock_guard<std::mutex> lock(runtime_class_mutex);
+                runtime_classes[name] = {i, found};
+                absent_classes.erase(name);
+                return found;
+            }
+        }
+
+        // UE may load a Blueprint after the boot snapshot. A short negative
+        // cache prevents repeated full-world scans while still retrying when
+        // the object count changes or the timeout expires.
+        {
+            std::lock_guard<std::mutex> lock(runtime_class_mutex);
+            absent_classes[name] = {count, std::chrono::steady_clock::now()};
         }
 
         return nullptr;
@@ -1765,22 +1866,28 @@ namespace reflection
 
     ue::UObject *find_first_instance(const std::string &class_name)
     {
+        ue::UClass *target_cls = find_class_ptr(class_name);
         int32_t count = get_num_elements();
         for (int32_t i = 0; i < count; i++)
         {
             ue::UObject *obj = get_object_at_index(i);
             if (!obj || !ue::is_valid_ptr(obj))
                 continue;
-            // Skip CDOs
-            std::string obj_name = get_short_name(obj);
-            if (ue::is_default_object(obj_name.c_str()))
+            if (ue::uobj_get_flags(obj) & (ue::RF_ClassDefaultObject |
+                    ue::RF_ArchetypeObject | ue::RF_BeginDestroyed | ue::RF_FinishDestroyed |
+                    ue::RF_NeedInitialization | ue::RF_NeedLoad | ue::RF_NeedPostLoad))
                 continue;
-            // Check class name
             ue::UClass *cls = ue::uobj_get_class(obj);
             if (!cls || !ue::is_valid_ptr(cls))
                 continue;
-            std::string cls_name = get_short_name(reinterpret_cast<const ue::UObject *>(cls));
-            if (type_name_matches(class_name, cls_name))
+            if (target_cls) {
+                if (cls != target_cls) continue;
+            } else {
+                std::string cls_name = get_short_name(reinterpret_cast<const ue::UObject *>(cls));
+                if (!type_name_matches(class_name, cls_name)) continue;
+            }
+            std::string obj_name = get_short_name(obj);
+            if (!obj_name.empty() && !ue::is_default_object(obj_name.c_str()))
                 return obj;
         }
         return nullptr;
@@ -1801,6 +1908,9 @@ namespace reflection
             ue::RF_FinishDestroyed;
 
         std::vector<ue::UObject *> result;
+        // Resolve the class once. Comparing its pointer before any FName work
+        // avoids converting the name of every object in a large UE world.
+        ue::UClass *target_cls = find_class_ptr(class_name);
         int32_t count = get_num_elements();
         for (int32_t i = 0; i < count; i++)
         {
@@ -1811,14 +1921,19 @@ namespace reflection
             int32_t obj_flags = ue::uobj_get_flags(obj);
             if (obj_flags & UNSAFE_FLAGS)
                 continue;
-            std::string obj_name = get_short_name(obj);
-            if (ue::is_default_object(obj_name.c_str()))
-                continue;
             ue::UClass *cls = ue::uobj_get_class(obj);
             if (!cls || !ue::is_valid_ptr(cls))
                 continue;
+            if (target_cls)
+            {
+                if (cls == target_cls)
+                    result.push_back(obj);
+                continue;
+            }
+            // Keep the name-based fallback for classes not yet in the cache.
             std::string cls_name = get_short_name(reinterpret_cast<const ue::UObject *>(cls));
-            if (type_name_matches(class_name, cls_name))
+            if (type_name_matches(class_name, cls_name)
+                && !ue::is_default_object(get_short_name(obj).c_str()))
                 result.push_back(obj);
         }
         return result;

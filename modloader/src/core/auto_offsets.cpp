@@ -1028,7 +1028,18 @@ namespace auto_offsets
             return EngineVersion::UE4_27;
         }
 
-        logger::log_error("AUTOOFF", "Could not detect engine version from binary strings");
+        // Shipping builds may strip their branch/version string entirely.
+        // Keep the already selected, game-specific bootstrap version rather
+        // than reporting an error and feeding UNKNOWN to later layout probes.
+        const auto &profile = game_profile::profile();
+        if (profile.detected_engine_version != EngineVersion::UNKNOWN)
+        {
+            logger::log_warn("AUTOOFF", "No binary version marker; using %s profile bootstrap layout",
+                             profile.display_name.c_str());
+            if (out_version_string) *out_version_string = profile.engine_version;
+            return profile.detected_engine_version;
+        }
+        logger::log_error("AUTOOFF", "Could not detect engine version or select a profile bootstrap layout");
         return EngineVersion::UNKNOWN;
     }
 
@@ -1193,7 +1204,7 @@ namespace auto_offsets
         if (result)
             logger::log_info("AUTOOFF", "GNames discovered at 0x%lX", static_cast<unsigned long>(result));
         else
-            logger::log_warn("AUTOOFF", "GNames NOT found via auto-discovery");
+            logger::log_info("AUTOOFF", "GNames pending: name pool may initialize after bootstrap");
 
         return result;
     }
@@ -1443,7 +1454,9 @@ namespace auto_offsets
         lo = (lo > 0x800) ? lo - 0x800 : 0; // small margin; ProcessEvent doesn't log itself
         hi += 0x800;
 
-        // 4. The UObject vtable entry inside [lo,hi] is ProcessEvent.
+        // 4. Accept only a unique UObject vtable entry inside [lo,hi]. A
+        // broader ScriptCore neighbourhood on a future build can contain
+        // multiple virtuals; choosing the first would hook the wrong method.
         uintptr_t found = 0;
         int hits = 0;
         for (int i = 0; i < 220; i++)
@@ -1462,7 +1475,7 @@ namespace auto_offsets
                  "ProcessEvent(vtable): ScriptCore range [0x%lX-0x%lX], vtable hits=%d -> 0x%lX",
                  (unsigned long)lo, (unsigned long)hi, hits, (unsigned long)found);
         log.push_back(msg);
-        return found;
+        return hits == 1 ? found : 0;
     }
 
     uintptr_t find_process_event(uintptr_t guobjectarray)
@@ -1621,6 +1634,25 @@ namespace auto_offsets
         //   MOV W9,#0x10000080 ; LDP X20,X21,[X0] (Class,Outer) ; LDR W22,[X0,#0x18] (SetFlags)
         //   ; LDR W8,[X20,#0xD4] (Class flags) ; TST W8,W9
         // Verified unique across the image; walk back to the prologue for the entry.
+        {
+            // UE5 build with the newer UClass layout (ClassFlags at +0xDC).
+            // Validate the params-struct loads (Class/Outer at +0, internal
+            // flags at +0x1C) and the class-flag test together. The old
+            // +0xD4 signature below does not occur in this engine build.
+            void *hit = pattern::scan(
+                "14 04 40 A9 04 1C 40 B9 18 70 40 B9 88 DE 40 B9 1F 01 09 6A");
+            if (hit)
+            {
+                uintptr_t fn = find_function_start(reinterpret_cast<uintptr_t>(hit), 0x100);
+                if (fn)
+                {
+                    symbols::StaticConstructObject_is_params_struct = true;
+                    log.push_back("StaticConstructObject(params-struct, UClass +0xDC signature)");
+                    result = fn;
+                    goto done;
+                }
+            }
+        }
         {
             void *hit = pattern::scan(
                 "09 10 80 52 09 00 A2 72 A8 83 1F F8 14 54 40 A9 16 18 40 B9 88 D6 40 B9 1F 01 09 6A");
@@ -1929,6 +1961,7 @@ namespace auto_offsets
         result.process_event_confidence = 0;
         result.total_discoveries = 0;
         result.failed_discoveries = 0;
+        result.pending_discoveries = 0;
 
         auto log = [&](const char *fmt, ...)
         {
@@ -1969,7 +2002,7 @@ namespace auto_offsets
             result.total_discoveries++;
         }
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++; // name pool may populate after bootstrap
 
         // 3. GUObjectArray
         log("--- Finding GUObjectArray ---");
@@ -2007,7 +2040,7 @@ namespace auto_offsets
         if (result.gengine)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 6. GWorld
         log("--- Finding GWorld ---");
@@ -2015,7 +2048,7 @@ namespace auto_offsets
         if (result.gworld)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 7. FName::Init
         log("--- Finding FName::Init ---");
@@ -2023,7 +2056,7 @@ namespace auto_offsets
         if (result.fname_init)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 8. StaticFindObject
         log("--- Finding StaticFindObject ---");
@@ -2031,7 +2064,7 @@ namespace auto_offsets
         if (result.static_find_object)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 9. StaticConstructObject
         log("--- Finding StaticConstructObject ---");
@@ -2039,7 +2072,7 @@ namespace auto_offsets
         if (result.static_construct_object)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 9b. StaticLoadObject
         log("--- Finding StaticLoadObject ---");
@@ -2047,7 +2080,7 @@ namespace auto_offsets
         if (result.static_load_object)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 9c. AppendString (FName::ToString) — Dumper-7 core scanner
         log("--- Finding AppendString (FName::ToString) ---");
@@ -2055,7 +2088,7 @@ namespace auto_offsets
         if (result.append_string)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 9d. GNatives — Dumper-7 core scanner
         log("--- Finding GNatives ---");
@@ -2063,7 +2096,7 @@ namespace auto_offsets
         if (result.gnatives)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 10. FField owner size
         log("--- Probing FField owner size ---");
@@ -2071,7 +2104,7 @@ namespace auto_offsets
         if (result.ffield_owner_size)
             result.total_discoveries++;
         else
-            result.failed_discoveries++;
+            result.pending_discoveries++;
 
         // 11. Standard UObject offsets (these are constant across all versions)
         result.uobject_name_offset = 0x18;
@@ -2079,7 +2112,8 @@ namespace auto_offsets
         result.uobject_outer_offset = 0x20;
 
         log("═══ AUTO-OFFSET DISCOVERY COMPLETE ═══");
-        log("Discovered: %d, Failed: %d", result.total_discoveries, result.failed_discoveries);
+        log("Discovered: %d, pending optional: %d, failed required: %d",
+            result.total_discoveries, result.pending_discoveries, result.failed_discoveries);
 
         return result;
     }

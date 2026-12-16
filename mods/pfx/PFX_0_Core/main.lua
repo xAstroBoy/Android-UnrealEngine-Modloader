@@ -28,13 +28,45 @@ local function unharden()
   pcall(function() CallNativeBySymbol("prctl", "iuuuuu", PR_SET_DUMPABLE, 1, 0, 0, 0) end)
 end
 unharden()
-LoopAsync(1500, function() unharden(); return false end)   -- survive re-hardening
+LoopAsync(1500, function()
+  if _G._CORE_GEN ~= MY_GEN then return true end
+  unharden()
+  return false
+end)   -- survive re-hardening without stacking loops after a hot-swap
 
 -- ── Base + heap check ────────────────────────────────────────────────────────
 local function base()
   local b = YUP.GetLibBase()
   return (type(b) == "number") and b or PtrToInt(b)
 end
+-- Task graph finalization can receive an object whose virtual destructor
+-- slot is null (observed tombstone at libUnreal+0x1DB2B58). Reject that task
+-- before Unreal mutates its flags and calls through the missing slot.
+pcall(function()
+  local entry = base() + 0x1DB2B2C
+  if (MemReadU64(entry) & 0xFFFFFFFF) == 0xA9BE7BFD
+     and (MemReadU64(entry + 4) & 0xFFFFFFFF) == 0xA9014FF4 then
+    Log(TAG .. ": task finalizer preflight = " .. tostring(
+      InstallVTablePreflightGuard(IntToPtr(entry), 0,
+        {0xB0}, "pfx_task_finalizer_preflight")))
+  else
+    Log(TAG .. ": task finalizer preflight skipped (binary signature changed)")
+  end
+end)
+-- The finalizer preflight can reject an invalid task, but that task may still
+-- be present in the scheduler's current array. Guard the scheduler's virtual
+-- dispatch too: tombstone #22 reached this BLR with the same rejected object
+-- and a null vtable slot (+0xB8). Verify the exact instructions in this build.
+pcall(function()
+  local site = base() + 0x1D50184
+  if (MemReadU64(site - 4) & 0xFFFFFFFF) == 0xF9405D08
+     and (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
+    Log(TAG .. ": task scheduler null-vcall source fix = " .. tostring(
+      InstallNullBLRX8Guard(IntToPtr(site), "pfx_task_scheduler_vcall_x8")))
+  else
+    Log(TAG .. ": task scheduler null-vcall guard skipped (binary signature changed)")
+  end
+end)
 -- Repeated startup tombstones (same libUnreal.so build) end at 0x442D8C4:
 -- an indirect virtual call through a null slot. Guard its containing function
 -- at 0x442D518 so a bad transient object cannot terminate the GameThread.
@@ -46,12 +78,8 @@ pcall(function()
     Log(TAG .. ": startup null-vcall guard = "
       .. tostring(InstallCrashGuard(IntToPtr(entry), "pfx_startup_vcall")))
     local site = base() + 0x442D8C4
-    if (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
-      Log(TAG .. ": startup null-vcall source fix = "
-        .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_startup_vcall_x8")))
-    else
-      Log(TAG .. ": startup null-vcall source fix skipped (call site changed)")
-    end
+    Log(TAG .. ": startup null-vcall source guard = "
+      .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_startup_vcall_x8")))
   else
     Log(TAG .. ": startup null-vcall guard skipped (binary signature changed)")
   end
@@ -59,15 +87,27 @@ end)
 -- The same build can also reach a null virtual slot while evaluating a menu
 -- widget. Tombstone #26: GameThread LR 0x476C554, BLR X8 at 0x476C550.
 -- Verify both the slot load and branch before guarding this call site.
+-- Validate the UObject's required vtable slots before this destruction routine
+-- mutates flags or detaches children. An instruction-level bypass later in the
+-- routine leaves an invalid object half-destroyed and can crash at 0x476C7F8.
+local preflight_ok, preflight_error = pcall(function()
+  local entry = base() + 0x476C234
+  if (MemReadU64(entry) & 0xFFFFFFFF) == 0xD10583FF
+     and (MemReadU64(entry + 4) & 0xFFFFFFFF) == 0xA9107BFD then
+    Log(TAG .. ": UObject destroy preflight = " .. tostring(
+      InstallVTablePreflightGuard(IntToPtr(entry), 1,
+        {0x210, 0x218, 0x5D0, 0x5F0}, "pfx_uobject_destroy_preflight")))
+  else
+    Log(TAG .. ": UObject destroy preflight skipped (binary signature changed)")
+  end
+end)
+if not preflight_ok then Log(TAG .. ": UObject destroy preflight error: " .. tostring(preflight_error)) end
 pcall(function()
   local site = base() + 0x476C550
-  if (MemReadU64(site - 4) & 0xFFFFFFFF) == 0xF9410908
-     and (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
-    Log(TAG .. ": menu null-vcall source fix = "
-      .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_menu_vcall_x8")))
-  else
-    Log(TAG .. ": menu null-vcall source fix skipped (call site changed)")
-  end
+  -- The loader may have installed this guard before Lua loads. The native
+  -- installer validates the original BLR or returns true for an existing guard.
+  Log(TAG .. ": menu null-vcall source guard = "
+    .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_menu_vcall_x8")))
 end)
 pcall(function()
   local site = base() + 0x476C748
@@ -77,6 +117,19 @@ pcall(function()
       .. tostring(InstallNullBLRX8Guard(IntToPtr(site), "pfx_menu_state_vcall_x8")))
   else
     Log(TAG .. ": menu state null-vcall source fix skipped (call site changed)")
+  end
+end)
+-- A later virtual call in the same destroy routine can become null after
+-- re-entrant cleanup, even when the object's vtable passed the entry
+-- preflight. The observed GameThread tombstones return from this exact BLR.
+pcall(function()
+  local site = base() + 0x476C7F8
+  if (MemReadU64(site - 4) & 0xFFFFFFFF) == 0xF942F908
+     and (MemReadU64(site) & 0xFFFFFFFF) == 0xD63F0100 then
+    Log(TAG .. ": destroy finalizer null-vcall source fix = " .. tostring(
+      InstallNullBLRX8Guard(IntToPtr(site), "pfx_destroy_finalizer_vcall_x8")))
+  else
+    Log(TAG .. ": destroy finalizer null-vcall source fix skipped (call site changed)")
   end
 end)
 -- Game heap floor. Was 0x7000000000, but the heap base VARIES per launch (ASLR +
@@ -96,30 +149,51 @@ local function heap(p) return p and p > 0x6000000000 and p < 0x8000000000 end
 -- with the AOBUnique / aob_make_unique tool, or IDA make_signature). If the AOB
 -- and the RVA disagree, the game moved the function → we log it and trust AOB.
 local _res_cache = {}
+local function signature_at(addr, sig)
+  if not addr or addr == 0 or not sig or sig == "" then return false end
+  local ok, matched = pcall(function()
+    local offset = 0
+    for byte in sig:gmatch("%S+") do
+      if byte:match("^%x%x$") and MemReadU8(addr + offset) ~= tonumber(byte, 16) then
+        return false
+      end
+      offset = offset + 1
+    end
+    return offset > 0
+  end)
+  return ok and matched or false
+end
 local function resolve(name, sig, rva)
   if _res_cache[name] then return _res_cache[name] end
   local addr = 0
-  if sig and sig ~= "" and rawget(_G, "AOBScan") then
+  local rva_addr = rva and (base() + rva) or 0
+  -- Most launches use the same binary. Validate the known address in-place
+  -- first; a full libUnreal AOB walk can stall one VR frame for ~200 ms.
+  if signature_at(rva_addr, sig) then
+    addr = rva_addr
+  elseif sig and sig ~= "" and rawget(_G, "AOBScan") then
     pcall(function()
       local m = AOBScan(sig, "libUnreal.so", 2)
       if m and #m == 1 then addr = m[1].abs end
     end)
   end
-  local rva_addr = rva and (base() + rva) or 0
   if addr == 0 then
-    addr = rva_addr                                  -- AOB miss → hardcoded RVA
+    Log(TAG .. string.format(": resolve('%s') failed signature validation; refusing stale RVA 0x%X",
+      name, rva_addr))
   elseif rva_addr ~= 0 and addr ~= rva_addr then
     Log(TAG .. string.format(": resolve('%s') AOB=0x%X != RVA=0x%X — GAME UPDATED, trusting AOB",
       name, addr, rva_addr))
   end
-  _res_cache[name] = addr
+  -- A failed lookup may be transient while the library is still being mapped.
+  -- Cache only verified addresses so a later bounded retry can recover.
+  if addr ~= 0 then _res_cache[name] = addr end
   return addr
 end
 
 -- ── 2. YUP offsets — THE single place to update on a game update ─────────────
 -- (verified for the current build; the game APK bump grew the board struct +0x20)
 local OFF = {
-  GETBALL    = 0x48A3798,  -- GetBall(S, idx) = *(*(S+ARR) + 8*idx)  (hook x0 = S)
+  GETBALL    = 0x59199E8,  -- GetBall(S, idx) = *(*(S+ARR) + 8*idx)  (hook x0 = S)
   VTABLE_S   = 0x6cba7c8,  -- S's vtable (validates a captured S)
   ARR        = 0x5E0,      -- S+ARR   = ball holder array
   COUNT      = 0x5E8,      -- S+COUNT = ball holder count (int)
@@ -163,9 +237,23 @@ local function install()
 end
 
 local function valid_S(s)
-  if not s or s == 0 then return false end
+  if not heap(s) then return false end
   local vp = 0; pcall(function() vp = MemReadU64(s) end)
-  return vp == base() + OFF.VTABLE_S
+  if vp == base() + OFF.VTABLE_S then return true end
+  -- Some tables use a derived board with a different vtable. Validate its
+  -- structure instead of rejecting every ball solely by an exact vtable.
+  local b = base()
+  if vp < b + 0x6000000 or vp >= b + 0xA000000 then return false end
+  local n = MemReadU64(s + OFF.COUNT) & 0xFFFFFFFF
+  if n < 1 or n > 16 then return false end
+  local arr = MemReadU64(s + OFF.ARR)
+  if not heap(arr) then return false end
+  local holder = MemReadU64(arr)
+  if not heap(holder) then return false end
+  local bs = MemReadU64(holder + OFF.HOLDER_BS)
+  if not heap(bs) then return false end
+  local radius = MemReadFloat(bs + OFF.RADIUS)
+  return radius and radius > 0.002 and radius < 0.2
 end
 -- get_S SELF-HEALS. The GetBall-captured _CORE_S goes stale across a table reload
 -- (the board S is freed + realloc'd, and GetBall may not re-fire before a caller
@@ -200,7 +288,7 @@ end
 local function each_ball(fn)
   local s = get_S(); if s == 0 then return end
   local arr = MemReadU64(s + OFF.ARR); if not heap(arr) then return end
-  local n = MemReadU64(s + OFF.COUNT) & 0xFFFFFFFF; if n > 8 then n = 8 end
+  local n = MemReadU64(s + OFF.COUNT) & 0xFFFFFFFF; if n > 16 then n = 16 end
   for i = 0, n - 1 do
     local h = MemReadU64(arr + i * 8)
     if heap(h) then
@@ -223,7 +311,7 @@ local function stash_mask()
   local M, s = get_M(), get_S()
   if M == 0 or s == 0 or MemReadU64(M + 8) ~= s then return nil end
   local cnt = MemReadU64(s + OFF.COUNT) & 0xFFFFFFFF
-  if cnt == 0 or cnt > 8 then return nil end
+  if cnt == 0 or cnt > 16 then return nil end
   local mask = MemReadU64(M + OFF.M_STASH) & 0xFFFFFFFF
   if (mask >> cnt) ~= 0 then return nil end
   return mask
@@ -232,7 +320,8 @@ end
 install()
 
 _G.PFXCore = {
-  base = base, heap = heap, OFF = OFF, unharden = unharden, resolve = resolve,
+  base = base, heap = heap, OFF = OFF, unharden = unharden,
+  resolve = resolve, signature_at = signature_at,
   get_S = get_S, get_M = get_M, each_ball = each_ball,
   ball_pos = ball_pos, ball_radius = ball_radius, set_ball_radius = set_ball_radius,
   ball_active = ball_active, stash_mask = stash_mask,
@@ -240,8 +329,13 @@ _G.PFXCore = {
 
 pcall(function() RegisterCommand("core_status", function()
   local s, m = get_S(), get_M()
-  return string.format("%s: dumpable-fix on | S=0x%X M=0x%X (elf@base=%08X)",
-    TAG, s, m, MemReadU64(base()) & 0xFFFFFFFF)
+  local slot = _G._CORE_CAPTURE_SLOT or 0
+  local raw_s = slot ~= 0 and MemReadU64(slot) or 0
+  local raw_m = slot ~= 0 and MemReadU64(slot + 8) or 0
+  local vp = heap(raw_s) and MemReadU64(raw_s) or 0
+  local count = heap(raw_s) and (MemReadU64(raw_s + OFF.COUNT) & 0xFFFFFFFF) or 0
+  return string.format("%s: S=0x%X M=0x%X rawS=0x%X rawM=0x%X vtable=0x%X count=%d base=0x%X",
+    TAG, s, m, raw_s, raw_m, vp, count, base())
 end) end)
 
 Log(TAG .. ": ready — _G.PFXCore exposed; /proc/self/mem unblocked")

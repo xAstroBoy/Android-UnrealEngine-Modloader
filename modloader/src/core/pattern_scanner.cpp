@@ -209,13 +209,30 @@ namespace pattern
 
         const uint8_t *mem = reinterpret_cast<const uint8_t *>(start);
         size_t scan_len = end - start - pat_len;
+        // A signature may start with many wildcards. Comparing those bytes at
+        // every address turns a failed scan of a large engine image into a
+        // multi-second game-thread stall. Locate the first fixed byte with
+        // memchr, then verify only those candidate addresses.
+        size_t anchor = 0;
+        while (anchor < pat_len && bytes[anchor].wildcard)
+            ++anchor;
+        if (anchor == pat_len)
+            return reinterpret_cast<void *>(start);
 
-        for (size_t i = 0; i <= scan_len; i++)
+        const uint8_t *cursor = mem + anchor;
+        const uint8_t *last = mem + scan_len + anchor;
+        while (cursor <= last)
         {
+            const size_t remaining = static_cast<size_t>(last - cursor) + 1;
+            const auto *hit = static_cast<const uint8_t *>(
+                memchr(cursor, bytes[anchor].value, remaining));
+            if (!hit)
+                break;
+            const uint8_t *candidate = hit - anchor;
             bool match = true;
             for (size_t j = 0; j < pat_len; j++)
             {
-                if (!bytes[j].wildcard && mem[i + j] != bytes[j].value)
+                if (!bytes[j].wildcard && candidate[j] != bytes[j].value)
                 {
                     match = false;
                     break;
@@ -223,8 +240,9 @@ namespace pattern
             }
             if (match)
             {
-                return reinterpret_cast<void *>(start + i);
+                return const_cast<uint8_t *>(candidate);
             }
+            cursor = hit + 1;
         }
         return nullptr;
     }
@@ -249,7 +267,9 @@ namespace pattern
             }
         }
 
-        logger::log_warn("PATTERN", "Pattern not found: %s", pattern_str.c_str());
+        // A scan miss is expected while probing alternative signatures. The
+        // caller decides whether the unresolved symbol is a real failure.
+        logger::log_debug("PATTERN", "Pattern not found: %s", pattern_str.c_str());
         return nullptr;
     }
 
@@ -385,7 +405,8 @@ namespace pattern
             }
         }
 
-        logger::log_warn("PATTERN", "String '%s' not found in any region", needle);
+        // Version/anchor discovery intentionally tests many absent strings.
+        logger::log_debug("PATTERN", "String '%s' not found in any region", needle);
         return nullptr;
     }
 

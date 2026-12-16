@@ -102,23 +102,13 @@ namespace symbols
         if (!disallow_hardcoded_fallbacks())
             return true;
 
-        // Pinball runs in dynamic-only mode. These core function symbols must
-        // come from live discovery/patterns, never from static profile offsets.
-        static const std::array<const char *, 6> kCoreBlocked = {
-            "ProcessEvent",
-            "StaticConstructObject_Internal",
-            "StaticFindObject",
-            "StaticLoadObject",
-            "FName::Init",
-            "GetTransientPackage",
-        };
-
-        for (const auto *blocked : kCoreBlocked)
-        {
-            if (name == blocked)
-                return false;
-        }
-        return true;
+        // Despite its name, the PFX stable_global_offsets table contains
+        // function RVAs from an older libUnreal build, not data globals.
+        // Several now point into function bodies. Dynamic-only must apply to
+        // every profile RVA; a structural/dynamic discovery may still register
+        // its own verified result later.
+        (void)name;
+        return false;
     }
 
     static bool validate_fallback_candidate(const std::string &name, uintptr_t candidate)
@@ -126,7 +116,16 @@ namespace symbols
         if (candidate == 0)
             return false;
 
-        if (name == "ProcessEvent")
+        // PFX offsets were captured from a different libUnreal build. Several
+        // now land in the middle of instructions/functions (for example the
+        // old PendulumBall_Detach offset lands on a CMP, and SetPause on an
+        // epilogue). Never turn such an address into a callable pointer.
+        // Dynamic pattern/ELF results are unaffected by this fallback gate.
+        const bool pfx_function = game_profile::is_pinball_fx() &&
+            name != "GUObjectArray" && name != "GNames" &&
+            name != "GNamePool" && name != "NamePoolData" &&
+            name != "GEngine" && name != "GWorld";
+        if (name == "ProcessEvent" || pfx_function)
         {
             if (!looks_like_function_entry(candidate))
             {
@@ -1126,21 +1125,21 @@ namespace symbols
 
         if (disallow_hardcoded_fallbacks() && !profile.fallback_offsets.empty())
         {
-            logger::log_warn("SYMBOL", "Hardcoded profile fallbacks are DISABLED for %s (dynamic-only mode)",
+            logger::log_info("SYMBOL", "Hardcoded profile fallbacks are disabled for %s (dynamic-only mode)",
                              profile.display_name.c_str());
         }
 
         // Register stable global offsets — ALWAYS applied regardless of dynamic-only mode.
         // These are data globals (GUObjectArray, GNames, GEngine) proved stable across updates.
         size_t registered_stable = 0;
+        size_t skipped_stale = 0;
         for (const auto &sg : profile.stable_global_offsets)
         {
             if (sg.offset != 0)
             {
                 if (!should_register_stable_global(sg.symbol_name))
                 {
-                    logger::log_warn("SYMBOL", "Stable fallback skipped in dynamic-only mode: %s @ +0x%lX",
-                                     sg.symbol_name.c_str(), sg.offset);
+                    skipped_stale++;
                     continue;
                 }
                 register_fallback(sg.symbol_name, sg.offset);
@@ -1149,6 +1148,8 @@ namespace symbols
                                  sg.symbol_name.c_str(), sg.offset);
             }
         }
+        if (skipped_stale)
+            logger::log_info("SYMBOL", "Skipped %zu unverified profile RVAs in dynamic-only mode", skipped_stale);
 
         // Register per-game pattern signatures
         for (const auto &sig : profile.pattern_signatures)
@@ -1179,7 +1180,11 @@ namespace symbols
 
         if (name == "_ZN7UObject12ProcessEventEP9UFunctionPv" || name == "ProcessEvent")
         {
-            discovered = auto_offsets::find_process_event();
+            // The vtable strategy needs a live UObject. On-demand resolution
+            // previously passed zero here, disabling that strategy even after
+            // GUObjectArray had been resolved during bootstrap.
+            uintptr_t objects = reinterpret_cast<uintptr_t>(resolve("GUObjectArray", false));
+            discovered = auto_offsets::find_process_event(objects);
             canonical = "ProcessEvent";
         }
         else if (name == "GUObjectArray")
@@ -1212,10 +1217,27 @@ namespace symbols
             discovered = auto_offsets::find_static_construct_object();
             canonical = "StaticConstructObject_Internal";
         }
+        else if (name == "StaticLoadObject")
+        {
+            discovered = auto_offsets::find_static_load_object();
+            canonical = "StaticLoadObject";
+        }
         else if (name == "FName::Init")
         {
             discovered = auto_offsets::find_fname_init();
             canonical = "FName::Init";
+        }
+        else if (name == "AppendString" || name == "FName::ToString")
+        {
+            // FNamePool is often uninitialized during bootstrap. Retry only
+            // when this capability is requested after GNames becomes live.
+            discovered = auto_offsets::find_append_string();
+            canonical = "AppendString";
+        }
+        else if (name == "GNatives")
+        {
+            discovered = auto_offsets::find_gnatives();
+            canonical = "GNatives";
         }
 
         if (discovered == 0)
@@ -1239,7 +1261,7 @@ namespace symbols
         return reinterpret_cast<void *>(discovered);
     }
 
-    void *resolve(const std::string &name)
+    void *resolve(const std::string &name, bool required)
     {
         std::lock_guard<std::recursive_mutex> lock(s_mutex);
 
@@ -1263,7 +1285,7 @@ namespace symbols
             s_cache[name] = result;
             return result;
         }
-        logger::log_warn("RESOLVE", "%s: dlsym failed", name.c_str());
+        logger::log_debug("RESOLVE", "%s: dlsym miss", name.c_str());
 
         // Priority 2: ELF symbol table scan (.dynsym + .symtab with substring and demangled matching)
         logger::log_info("RESOLVE", "%s: trying ELF scan...", name.c_str());
@@ -1273,7 +1295,7 @@ namespace symbols
             s_cache[name] = result;
             return result;
         }
-        logger::log_warn("RESOLVE", "%s: ELF scan failed", name.c_str());
+        logger::log_debug("RESOLVE", "%s: ELF scan miss", name.c_str());
 
         // Priority 2.5 (ProcessEvent only): prefer validated fallback candidate
         // before pattern scan. Auto-offset discovery updates fallback offsets at
@@ -1339,6 +1361,19 @@ namespace symbols
                         }
                     }
                 }
+                else if (game_profile::is_pinball_fx() &&
+                         name != "GUObjectArray" && name != "GNames" &&
+                         name != "GNamePool" && name != "NamePoolData" &&
+                         name != "GEngine" && name != "GWorld" &&
+                         !looks_like_function_entry(reinterpret_cast<uintptr_t>(result)))
+                {
+                    // A byte match can land in the middle of an unrelated
+                    // function. The current YUP singleton signature did so;
+                    // calling that raw hit would be unsafe.
+                    logger::log_warn("RESOLVE", "%s: AOB hit 0x%lX rejected (not a function entry)",
+                                     name.c_str(), reinterpret_cast<uintptr_t>(result));
+                    result = nullptr;
+                }
 
                 if (result)
                 {
@@ -1349,7 +1384,7 @@ namespace symbols
                 }
                 logger::log_warn("RESOLVE", "%s: pattern hit rejected after prologue validation", name.c_str());
             }
-            logger::log_warn("RESOLVE", "%s: pattern scan failed", name.c_str());
+            logger::log_debug("RESOLVE", "%s: pattern scan miss", name.c_str());
         }
 
         // Priority 3.25: Relative offset resolution — find via anchor + delta
@@ -1362,7 +1397,7 @@ namespace symbols
             int64_t delta = rel_it->second.second;
             logger::log_info("RESOLVE", "%s: trying relative offset from %s (delta=0x%lX)...",
                              name.c_str(), anchor_name.c_str(), static_cast<long>(delta));
-            void *anchor = resolve(anchor_name);
+            void *anchor = resolve(anchor_name, required);
             if (anchor)
             {
                 result = reinterpret_cast<void *>(
@@ -1388,7 +1423,7 @@ namespace symbols
             s_cache[name] = result;
             return result;
         }
-        logger::log_warn("RESOLVE", "%s: runtime auto-discovery failed", name.c_str());
+        logger::log_debug("RESOLVE", "%s: runtime auto-discovery miss", name.c_str());
 
         // Priority 4: Registered fallback offset (dynamic-discovered or profile-provided)
         auto fb_it = s_fallbacks.find(name);
@@ -1415,7 +1450,10 @@ namespace symbols
         }
 
         // Priority 5: Give up
-        logger::log_error("RESOLVE", "%s: FAILED — symbol not found by any method", name.c_str());
+        if (required)
+            logger::log_error("RESOLVE", "%s: required symbol not found by any method", name.c_str());
+        else
+            logger::log_info("RESOLVE", "%s: optional capability unavailable", name.c_str());
         return nullptr;
     }
 
@@ -1498,19 +1536,19 @@ namespace symbols
         }
 
         // StaticFindObject — fallback offset registered in init()
-        void *sfo = resolve("StaticFindObject");
+        void *sfo = resolve("StaticFindObject", false);
         StaticFindObject = reinterpret_cast<ue::StaticFindObjectFn>(sfo);
         logger::log_info("SYMBOL", "StaticFindObject: %s", sfo ? "OK" : "NOT FOUND");
 
         // StaticLoadObject — fallback offset registered in init()
-        void *slo = resolve("StaticLoadObject");
+        void *slo = resolve("StaticLoadObject", false);
         StaticLoadObject = reinterpret_cast<ue::StaticLoadObjectFn>(slo);
         logger::log_info("SYMBOL", "StaticLoadObject: %s", slo ? "OK" : "NOT FOUND");
 
         // StaticLoadClass — try native symbol first, fall back to C++ wrapper
         // In stripped UE5 binaries, StaticLoadClass is inlined/stripped.
         // It's just: return (UClass*)StaticLoadObject(BaseClass, Outer, Name, Filename, Flags|0x20000, Sandbox, false);
-        void *slc = resolve("StaticLoadClass");
+        void *slc = resolve("StaticLoadClass", false);
         if (!slc && StaticLoadObject)
         {
             // Implement as a trampoline — use a static lambda to match the signature
@@ -1539,21 +1577,21 @@ namespace symbols
         }
 
         // StaticConstructObject_Internal — fallback offset registered in init()
-        void *sco = resolve("StaticConstructObject_Internal");
+        void *sco = resolve("StaticConstructObject_Internal", false);
         StaticConstructObject = reinterpret_cast<ue::StaticConstructObjectFn>(sco);
         // find_static_construct_object() set the ABI flag while resolving.
         logger::log_info("SYMBOL", "StaticConstructObject: %s (ABI=%s)", sco ? "OK" : "NOT FOUND",
                          StaticConstructObject_is_params_struct ? "params-struct/UE4.26+" : "multi-arg/legacy");
 
         // GetTransientPackage
-        void *gtp = resolve("_Z19GetTransientPackagev");
+        void *gtp = resolve("_Z19GetTransientPackagev", false);
         if (!gtp)
-            gtp = resolve("GetTransientPackage");
+            gtp = resolve("GetTransientPackage", false);
         GetTransientPackage = reinterpret_cast<GetTransientPackageFn>(gtp);
         logger::log_info("SYMBOL", "GetTransientPackage: %s", gtp ? "OK" : "NOT FOUND");
 
         // PakMount — try multiple mangled forms
-        void *pm = resolve("FPakPlatformFile::Mount");
+        void *pm = resolve("FPakPlatformFile::Mount", false);
         PakMount = reinterpret_cast<ue::PakMountFn>(pm);
         logger::log_info("SYMBOL", "FPakPlatformFile::Mount: %s", pm ? "OK" : "NOT FOUND");
 
@@ -1575,13 +1613,13 @@ namespace symbols
         // unresolved alias probes that are known absent in this title.
         if (!is_handboi)
         {
-            GNames = resolve("GNames");
+            GNames = resolve("GNames", false);
             if (!GNames)
-                GNames = resolve("_ZL6GNames");
+                GNames = resolve("_ZL6GNames", false);
             if (!GNames)
-                GNames = resolve("GNamePool");
+                GNames = resolve("GNamePool", false);
             if (!GNames)
-                GNames = resolve("NamePoolData");
+                GNames = resolve("NamePoolData", false);
         }
         else
         {
@@ -1592,9 +1630,9 @@ namespace symbols
         {
             // HandBoi uses GNameBlocksDebug (IDA-confirmed) rather than exported GNames.
             // Reflection layer derives FNamePool from this global directly.
-            gname_blocks_debug = resolve("GNameBlocksDebug");
+            gname_blocks_debug = resolve("GNameBlocksDebug", false);
             if (!gname_blocks_debug)
-                gname_blocks_debug = resolve("_ZL16GNameBlocksDebug");
+                gname_blocks_debug = resolve("_ZL16GNameBlocksDebug", false);
             if (gname_blocks_debug)
             {
                 logger::log_warn("SYMBOL", "GNames unresolved; HandBoi will use GNameBlocksDebug fallback @ 0x%lX",
@@ -1629,11 +1667,11 @@ namespace symbols
         }
 
         // GEngine
-        GEngine = resolve("GEngine");
+        GEngine = resolve("GEngine", false);
         logger::log_info("SYMBOL", "GEngine: %s", GEngine ? "OK" : "NOT FOUND (non-critical)");
 
         // GWorld
-        GWorld = resolve("GWorld");
+        GWorld = resolve("GWorld", false);
         logger::log_info("SYMBOL", "GWorld: %s", GWorld ? "OK" : "NOT FOUND (non-critical)");
 
         // ── RE4 VR specific symbols — skip on other games ──
@@ -1651,20 +1689,20 @@ namespace symbols
 
         // FName::Init — used for constructing FNames from strings at runtime
         // Mangled: _ZN5FNameC1EPKcj or FName::FName(wchar_t const*, int)
-        void *fni = resolve("FName::Init");
+        void *fni = resolve("FName::Init", false);
         if (!fni)
-            fni = resolve("FName::FName");
+            fni = resolve("FName::FName", false);
         if (!fni)
-            fni = resolve("_ZN5FNameC1EPKwi");
+            fni = resolve("_ZN5FNameC1EPKwi", false);
         if (!fni)
-            fni = resolve("_ZN5FNameC2EPKwi");
+            fni = resolve("_ZN5FNameC2EPKwi", false);
         FName_Init = reinterpret_cast<FName_InitFn>(fni);
         logger::log_info("SYMBOL", "FName_Init: %s", fni ? "OK" : "NOT FOUND (FName construction from string unavailable)");
 
         // FOutputDevice::Log — used for outputting to UE log devices
-        void *fol = resolve("FOutputDevice::Log");
+        void *fol = resolve("FOutputDevice::Log", false);
         if (!fol)
-            fol = resolve("_ZN13FOutputDevice3LogEPKw");
+            fol = resolve("_ZN13FOutputDevice3LogEPKw", false);
         FOutputDevice_Log = reinterpret_cast<FOutputDevice_LogFn>(fol);
         logger::log_info("SYMBOL", "FOutputDevice_Log: %s", fol ? "OK" : "NOT FOUND (non-critical)");
 

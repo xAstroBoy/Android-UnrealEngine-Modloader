@@ -42,7 +42,25 @@ namespace ida_map
         std::string ue_path;    // /Script/Pkg.Class:Function (comment)
         uint32_t flags;         // EFunctionFlags
         bool is_code;           // true = function, false = data global
+        std::vector<reflection::PropertyInfo> params; // reflected exec parameter frame
+        uint16_t parms_size = 0;
     };
+
+    static const char *property_type_name(reflection::PropType type)
+    {
+        static constexpr const char *names[] = {
+            "Unknown", "BoolProperty", "ByteProperty", "Int8Property", "Int16Property",
+            "IntProperty", "Int64Property", "UInt16Property", "UInt32Property", "UInt64Property",
+            "FloatProperty", "DoubleProperty", "NameProperty", "StrProperty", "TextProperty",
+            "ObjectProperty", "WeakObjectProperty", "LazyObjectProperty", "SoftObjectProperty",
+            "ClassProperty", "SoftClassProperty", "InterfaceProperty", "StructProperty",
+            "ArrayProperty", "MapProperty", "SetProperty", "EnumProperty", "DelegateProperty",
+            "MulticastDelegateProperty", "MulticastInlineDelegateProperty",
+            "MulticastSparseDelegateProperty", "FieldPathProperty"
+        };
+        const auto index = static_cast<size_t>(type);
+        return index < sizeof(names) / sizeof(names[0]) ? names[index] : "Unknown";
+    }
 
     // ── Engine module address range (from /proc/self/maps) ──────────────────
     // Used to reject Func pointers that don't live inside the engine library
@@ -236,6 +254,8 @@ namespace ida_map
                                                  : (ci.full_name + ":" + fi.name);
                 e.flags = fi.flags;
                 e.is_code = true;
+                e.params = fi.params;
+                e.parms_size = fi.parms_size;
 
                 // Unique identifier: exec_<Class>_<Function>, disambiguated.
                 std::string base_ident = sanitize_ident("exec_" + ci.name + "_" + fi.name);
@@ -413,14 +433,24 @@ namespace ida_map
             {
                 const auto &e = v[i];
                 fprintf(f, "    {\"rva\": \"0x%lX\", \"name\": \"%s\", \"full_name\": \"%s\", "
-                           "\"ue_path\": \"%s\", \"flags\": \"0x%X\", \"kind\": \"%s\"}%s\n",
+                           "\"ue_path\": \"%s\", \"flags\": \"0x%X\", \"kind\": \"%s\", "
+                           "\"parms_size\": %u, \"params_source\": \"UFunction reflection\", \"params\": [",
                         (unsigned long)e.rva,
                         json_escape(e.ident).c_str(),
                         json_escape(e.full_name).c_str(),
                         json_escape(e.ue_path).c_str(),
                         e.flags,
-                        e.is_code ? "code" : "data",
-                        (i + 1 < v.size()) ? "," : "");
+                        e.is_code ? "code" : "data", e.parms_size);
+                for (size_t p = 0; p < e.params.size(); ++p) {
+                    const auto &param = e.params[p];
+                    fprintf(f, "%s{\"name\": \"%s\", \"type\": \"%s\", \"inner_type\": \"%s\", "
+                               "\"offset\": %d, \"size\": %d, \"flags\": \"0x%llX\"}",
+                            p ? ", " : "", json_escape(param.name).c_str(),
+                            property_type_name(param.type), json_escape(param.inner_type_name).c_str(),
+                            param.offset, param.element_size,
+                            static_cast<unsigned long long>(param.flags));
+                }
+                fprintf(f, "]}%s\n", (i + 1 < v.size()) ? "," : "");
             }
             fprintf(f, "  ]");
         };

@@ -55,6 +55,9 @@ extern thread_local sigjmp_buf g_hook_install_jmp;
 // Attribution: name of the hook whose original/install is executing on this
 // thread (points into a HookRecord's std::string — records are never freed).
 extern thread_local const char *g_hook_ctx_name;
+extern thread_local volatile uintptr_t g_hook_fault_pc;
+extern thread_local volatile uintptr_t g_hook_fault_lr;
+extern thread_local volatile uintptr_t g_hook_fault_addr;
 
 namespace lua_uobject
 {
@@ -140,7 +143,7 @@ namespace crash_guard
 
     // ═══ Counters (async-signal-safe writers) ════════════════════════════════
     static std::atomic<uint64_t> s_total{0};
-    static std::atomic<uint64_t> s_by_kind[7] = {};
+    static std::atomic<uint64_t> s_by_kind[9] = {};
     static std::atomic<uint64_t> s_dropped{0};
     static std::atomic<uint64_t> s_seq{0};
 
@@ -156,6 +159,8 @@ namespace crash_guard
         case Kind::UFunctionCall: return "ufunction-call";
         case Kind::ModLoad:       return "mod-load";
         case Kind::GlobalSkip:    return "global-skip";
+        case Kind::NullCall:      return "null-call";
+        case Kind::VTableRepair:  return "vtable-repair";
         default:                  return "none";
         }
     }
@@ -199,6 +204,7 @@ namespace crash_guard
     // -1 instead of a nested fault. fd is opened once in init() so the handler
     // never calls open().
     static int s_mem_fd = -1;
+    static bool s_mem_writable = false;
 
     static bool sig_safe_read(uintptr_t addr, void *out, size_t n)
     {
@@ -291,6 +297,8 @@ namespace crash_guard
 
     // ═══ Our own library range (global skips must never hide OUR bugs) ═══════
     static uintptr_t s_self_base = 0, s_self_end = 0;
+    static uintptr_t s_engine_text_base = 0, s_engine_text_end = 0;
+    static uintptr_t s_engine_base = 0, s_engine_end = 0;
 
     static int find_self_cb(struct dl_phdr_info *dlinfo, size_t, void *)
     {
@@ -313,6 +321,74 @@ namespace crash_guard
         }
         return 0;
     }
+
+    static int find_engine_text_cb(struct dl_phdr_info *dlinfo, size_t, void *)
+    {
+        if (!dlinfo->dlpi_name ||
+            (!strstr(dlinfo->dlpi_name, "libUnreal.so") &&
+             !strstr(dlinfo->dlpi_name, "libUE4.so"))) return 0;
+        uintptr_t lo = UINTPTR_MAX, hi = 0;
+        for (int i = 0; i < dlinfo->dlpi_phnum; ++i) {
+            const auto &ph = dlinfo->dlpi_phdr[i];
+            if (ph.p_type != PT_LOAD) continue;
+            const uintptr_t a = dlinfo->dlpi_addr + ph.p_vaddr;
+            const uintptr_t b = a + ph.p_memsz;
+            if (a < lo) lo = a;
+            if (b > hi) hi = b;
+            if (ph.p_flags & PF_X) {
+                if (!s_engine_text_base || a < s_engine_text_base) s_engine_text_base = a;
+                if (b > s_engine_text_end) s_engine_text_end = b;
+            }
+        }
+        s_engine_base = lo;
+        s_engine_end = hi;
+        return 1;
+    }
+
+#if defined(__aarch64__)
+    static bool repair_truncated_engine_vtable(ucontext_t *uc, uintptr_t fault,
+                                               uint32_t insn)
+    {
+        // 64-bit LDR Xt,[Xn,#imm12*8], normally a virtual-method fetch.
+        // Only repair the exact observed pattern: Xn and the object's first
+        // word contain the same 32-bit-truncated pointer, while the missing
+        // high bits uniquely place a real vtable inside this engine image.
+        if (!s_mem_writable || !s_engine_base || !s_engine_text_base ||
+            (insn & 0xFFC00000u) != 0xF9400000u) return false;
+        const unsigned rn = (insn >> 5) & 31u;
+        if (rn >= 31) return false;
+        const uintptr_t truncated = arch::uc_reg(uc, rn);
+        const uintptr_t object = arch::uc_reg(uc, 0);
+        const uintptr_t offset = ((insn >> 10) & 0xFFFu) * 8u;
+        if (truncated < 0x10000 || truncated > UINT32_MAX ||
+            object < 0x10000 || (object & 7) ||
+            fault != truncated + offset) return false;
+        uintptr_t stored = 0;
+        if (!sig_safe_read(object, &stored, sizeof(stored)) || stored != truncated)
+            return false;
+        const uintptr_t candidate = (s_engine_base & ~uintptr_t{UINT32_MAX}) | truncated;
+        if (candidate < s_engine_base || candidate >= s_engine_end ||
+            s_engine_end - candidate < sizeof(uintptr_t) ||
+            offset > s_engine_end - candidate - sizeof(uintptr_t)) return false;
+        uintptr_t method = 0;
+        if (!sig_safe_read(candidate + offset, &method, sizeof(method)) ||
+            method < s_engine_text_base || method >= s_engine_text_end ||
+            (method & 3)) return false;
+        uint32_t method_insn = 0;
+        if (!sig_safe_read(method, &method_insn, sizeof(method_insn))) return false;
+        uintptr_t first_method = 0;
+        if (!sig_safe_read(candidate, &first_method, sizeof(first_method)) ||
+            first_method < s_engine_text_base || first_method >= s_engine_text_end)
+            return false;
+        // /proc/self/mem avoids a nested SIGSEGV if the object was freed or
+        // protected between validation and the write. Retry the faulting LDR
+        // only after the full pointer has been written back to the object.
+        if (pwrite64(s_mem_fd, &candidate, sizeof(candidate),
+                     static_cast<off64_t>(object)) != sizeof(candidate)) return false;
+        uc->uc_mcontext.regs[rn] = candidate;
+        return true;
+    }
+#endif
 
 #if defined(__arm__)
     // ═══ Global instruction-skip (ARM32 / Thumb load/store emulate-as-zero) ══
@@ -604,6 +680,10 @@ namespace crash_guard
 
         if (hw_fault && g_in_hook_original_call)
         {
+            ucontext_t *uc = static_cast<ucontext_t *>(ucontext_raw);
+            g_hook_fault_pc = uc ? arch::uc_pc(uc) : 0;
+            g_hook_fault_lr = uc ? arch::uc_lr(uc) : 0;
+            g_hook_fault_addr = fault;
             file_recovered(Kind::HookOriginal, sig, info, ucontext_raw, g_hook_ctx_name);
             siglongjmp(g_hook_recovery_jmp, sig);
         }
@@ -654,9 +734,42 @@ namespace crash_guard
             uintptr_t pc = arch::uc_pc(uc);
             if (pc >= s_self_base && pc < s_self_end)
                 break; // our own bugs stay loud
+#if defined(__aarch64__)
+            // A null virtual-call target faults at PC=0, so there is no
+            // faulting instruction to decode. The LR points just past BLR.
+            // Resume only when that BLR is in the engine's executable segment
+            // and the observed target PC is null. This covers engine
+            // call sites without growing a per-game list of instrumented RVAs.
+            if (pc == 0 && fault == 0 && s_engine_text_base) {
+                const uintptr_t lr = arch::uc_lr(uc);
+                if (lr >= s_engine_text_base + 4 && lr <= s_engine_text_end &&
+                    (lr & 3) == 0) {
+                    uint32_t call = 0;
+                    if (sig_safe_read(lr - 4, &call, sizeof(call)) &&
+                        (call & 0xFFFFFC1F) == 0xD63F0000) {
+                        const unsigned rn = (call >> 5) & 31;
+                        if (rn < 31 && storm_brake_ok()) {
+                            file_recovered(Kind::NullCall, sig, info, ucontext_raw,
+                                           "engine null indirect call", call);
+                            uc->uc_mcontext.regs[0] = 0;
+                            arch::uc_set_pc(uc, lr);
+                            return true;
+                        }
+                    }
+                }
+            }
+#endif
             uint32_t insn = 0;
             if (!sig_safe_read(pc, &insn, 4))
                 break; // wild jump — PC itself unreadable
+#if defined(__aarch64__)
+            if (pc >= s_engine_text_base && pc < s_engine_text_end &&
+                repair_truncated_engine_vtable(uc, fault, insn)) {
+                file_recovered(Kind::VTableRepair, sig, info, ucontext_raw,
+                               "restored truncated engine vtable", insn);
+                return true; // retry the LDR with the validated full vtable
+            }
+#endif
             if (!storm_brake_ok())
                 break;
             // Dry-run decode first: a refused instruction stays fatal and is
@@ -675,9 +788,13 @@ namespace crash_guard
     // ═══ Boot init ════════════════════════════════════════════════════════════
     void init()
     {
-        if (s_mem_fd < 0)
-            s_mem_fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+        if (s_mem_fd < 0) {
+            s_mem_fd = open("/proc/self/mem", O_RDWR | O_CLOEXEC);
+            s_mem_writable = s_mem_fd >= 0;
+            if (s_mem_fd < 0) s_mem_fd = open("/proc/self/mem", O_RDONLY | O_CLOEXEC);
+        }
         dl_iterate_phdr(find_self_cb, nullptr);
+        dl_iterate_phdr(find_engine_text_cb, nullptr);
         static const char *gm_names[] = {"off", "null-only", "all"};
         logger::log_info("CGUARD",
                          "Crash guard v2 ready (enabled=%s, global=%s, ring=%d, mem_fd=%d, "
@@ -976,7 +1093,7 @@ namespace crash_guard
     {
         Stats s{};
         s.total = s_total.load(std::memory_order_relaxed);
-        for (int i = 0; i < 7; i++)
+        for (int i = 0; i < 9; i++)
             s.by_kind[i] = s_by_kind[i].load(std::memory_order_relaxed);
         s.dropped = s_dropped.load(std::memory_order_relaxed);
         s.suppressed_log = s_suppressed_log.load(std::memory_order_relaxed);

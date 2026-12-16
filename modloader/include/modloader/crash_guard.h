@@ -46,6 +46,8 @@ namespace crash_guard
         UFunctionCall, // Call()/CallBg() ProcessEvent invocation
         ModLoad,       // a mod's main.lua executing during load
         GlobalSkip,    // instruction-skip recovery anywhere in game code
+        NullCall,      // null indirect call target in engine code
+        VTableRepair,  // restored a truncated engine vtable pointer
     };
 
     // ═══ Master toggle ══════════════════════════════════════════════════════
@@ -103,7 +105,7 @@ namespace crash_guard
     struct Stats
     {
         uint64_t total;          // recoveries since boot (all kinds)
-        uint64_t by_kind[7];     // indexed by Kind
+        uint64_t by_kind[9];     // indexed by Kind
         uint64_t dropped;        // ring overflow — counted but not filed
         uint64_t sites;          // distinct crash PCs seen by drain()
         uint64_t suppressed_log; // records counted-only due to per-site limit

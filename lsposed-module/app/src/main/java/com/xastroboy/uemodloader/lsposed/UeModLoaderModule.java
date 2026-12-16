@@ -392,9 +392,10 @@ public class UeModLoaderModule implements IXposedHookLoadPackage, IXposedHookZyg
 
     /**
      * Find an on-disk, loadable copy of libmodloader.so. Tries, in order:
-     *   1. Module's extracted nativeLibraryDir derived from the APK path.
-     *   2. Module's nativeLibraryDir via PackageManager.
-     *   3. Extract the lib from the module APK into the game's codeCacheDir.
+     *   1. A verified override in the game's own files/modloader directory.
+     *   2. Module's extracted nativeLibraryDir derived from the APK path.
+     *   3. Module's nativeLibraryDir via PackageManager.
+     *   4. Extract the lib from the module APK into the game's codeCacheDir.
      */
     private String resolvePayloadPath(Context ctx) {
         // The module app installs with the device's primary ABI (arm64 on Quest),
@@ -405,7 +406,26 @@ public class UeModLoaderModule implements IXposedHookLoadPackage, IXposedHookZyg
         // through to extracting the armeabi-v7a payload from the module APK zip.
         final String subdir = targetIs64() ? "lib/arm64/" : "lib/arm/";
 
-        // 1. Derive from the module APK path: <apkdir>/lib/<abi>/libmodloader.so
+        // An updated native loader can be deployed without reinstalling the
+        // LSPosed module. The previous bootstrap always overwrote codeCacheDir
+        // from its bundled APK, silently reverting every native fix on launch.
+        // Keep this a regular file in the game's private data directory: no
+        // symlink, mount, or patch to the game's APK is involved.
+        if (ctx != null) {
+            try {
+                File overrideDir = new File(ctx.getFilesDir(), "modloader");
+                File override = new File(overrideDir, PAYLOAD_SO);
+                if (!java.nio.file.Files.isSymbolicLink(override.toPath())
+                        && override.isFile() && elfMatchesTarget(override)) {
+                    log("using validated game-data payload override: " + override);
+                    return override.getAbsolutePath();
+                }
+            } catch (Throwable t) {
+                log("payload override unavailable: " + t);
+            }
+        }
+
+        // 2. Derive from the module APK path: <apkdir>/lib/<abi>/libmodloader.so
         if (sModulePath != null) {
             try {
                 File apkDir = new File(sModulePath).getParentFile();

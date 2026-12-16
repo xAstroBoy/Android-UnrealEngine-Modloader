@@ -4,6 +4,7 @@
 
 #include "modloader/adb_bridge.h"
 #include "modloader/lua_engine.h"
+#include "modloader/lua_delayed_actions.h"
 #include "modloader/mod_loader.h"
 #include "modloader/pak_mounter.h"
 #include "modloader/lua_dump_generator.h"
@@ -69,7 +70,9 @@ namespace adb_bridge
     };
 
     // ═══ Custom command registry ════════════════════════════════════════════
-    static std::unordered_map<std::string, CommandHandler> s_custom_commands;
+    // Copying a CommandHandler can copy its captured sol::function. Never do
+    // that on the ADB thread while the game thread is executing Lua.
+    static std::unordered_map<std::string, std::shared_ptr<CommandHandler>> s_custom_commands;
     // Wrappers let a mod ENHANCE an existing command (built-in or custom): the
     // wrapper receives the args plus a `call_original` thunk it may invoke,
     // inspect, and augment. Keyed by command name.
@@ -79,7 +82,7 @@ namespace adb_bridge
     void register_command(const std::string &name, CommandHandler handler)
     {
         std::lock_guard<std::mutex> lock(s_command_mutex);
-        s_custom_commands[name] = handler;
+        s_custom_commands[name] = std::make_shared<CommandHandler>(std::move(handler));
         logger::log_info("ADB", "Registered custom command: '%s'", name.c_str());
     }
 
@@ -575,6 +578,11 @@ namespace adb_bridge
     {
         // Re-walk GUObjectArray to capture newly loaded classes, then regenerate SDK
         int files = sdk_gen::regenerate();
+        // The UE reflection pass cannot enumerate non-UFunction C++ exports.
+        // Pair it with the existing ELF .dynsym/.symtab dumper on explicit
+        // requests, without adding disk I/O to normal game startup.
+        const std::string native_path = paths::data_dir() + "/symbol_dump.txt";
+        const int native_count = symbols::dump_symbols(native_path);
         json result;
         result["classes"] = sdk_gen::class_count();
         result["structs"] = sdk_gen::struct_count();
@@ -583,7 +591,9 @@ namespace adb_bridge
         result["cxx_header_path"] = paths::cxx_header_dir();
         result["lua_types_path"] = paths::lua_types_dir();
         result["legacy_sdk_path"] = paths::sdk_dir();
-        result["note"] = "Re-walked GUObjectArray and regenerated SDK (CXXHeaderDump + Lua + Legacy)";
+        result["native_symbol_count"] = native_count;
+        result["native_symbol_path"] = native_path;
+        result["note"] = "Regenerated reflected SDK, native UFunction parameter metadata, and ELF symbols";
         return ok_response(result);
     }
 
@@ -1170,6 +1180,9 @@ namespace adb_bridge
             return handle_native_patch_set(cmd);
         if (command == "exec_lua")
             return handle_exec_lua(cmd);
+        if (command == "active_lua_callback")
+            return ok_response(json{{"owner_hash", lua_delayed::active_owner_hash()},
+                                    {"handle", lua_delayed::active_action_handle()}});
         if (command == "list_hooks")
             return handle_list_hooks();
         if (command == "dump_sdk")
@@ -1438,7 +1451,7 @@ namespace adb_bridge
         // Check custom commands registered by Lua mods
         // These callbacks invoke Lua functions — must run on game thread
         {
-            CommandHandler handler;
+            std::shared_ptr<CommandHandler> handler;
             std::string args;
             {
                 std::lock_guard<std::mutex> lock(s_command_mutex);
@@ -1464,14 +1477,22 @@ namespace adb_bridge
                 };
                 auto ctx = std::make_shared<CmdContext>();
 
-                pe_hook::queue_game_thread([ctx, handler, args]()
+                pe_hook::queue_game_thread([ctx, handler = std::move(handler), args]()
                                            {
                 if (ctx->cancelled.load(std::memory_order_acquire)) {
                     logger::log_warn("ADB", "Custom command: skipping cancelled/timed-out");
                     return;
                 }
                 GameThreadCommandScope scope;
-                ctx->result = handler(args);
+                try { ctx->result = (*handler)(args); }
+                catch (const std::exception &e) {
+                    ctx->result = std::string("error: ") + e.what();
+                    logger::log_error("ADB", "Custom command exception: %s", e.what());
+                }
+                catch (...) {
+                    ctx->result = "error: unknown custom command exception";
+                    logger::log_error("ADB", "Unknown custom command exception");
+                }
                 {
                     std::lock_guard<std::mutex> lk(ctx->mtx);
                     ctx->done.store(true, std::memory_order_release);

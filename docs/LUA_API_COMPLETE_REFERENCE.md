@@ -256,6 +256,7 @@ The table returned by `RebuildClass(name)` has these fields/methods:
 | `FindSymbol` | `(name: string)` | lightuserdata\|nil | Find a symbol by name via dlsym |
 | `Resolve` | `(name: string, fallbackOffset?: int64)` | lightuserdata\|nil | Resolve symbol or use fallback offset from lib base |
 | `FindPattern` | `(pattern: string)` | lightuserdata\|nil | Scan for byte pattern in memory |
+| `NativeStringXrefs` | `(needle: string, cursor?: int64, budgetBytes?: int)` | table | Scan a bounded slice of the selected engine library for ARM64 ADRP+ADD references to a native string. Returns `string_addr`, `refs` (`abs`, `off`, `kind`), `next`, and `done`. Call again with `next` until `done`. Useful for stripped native functions absent from the UObject SDK. |
 | `Offset` | `(base: lightuserdata, offset: int64)` | lightuserdata | Pointer arithmetic: base + offset |
 
 ### Delayed Actions & Async
@@ -265,6 +266,7 @@ The table returned by `RebuildClass(name)` has these fields/methods:
 |---|---|---|---|
 | `ExecuteWithDelay` | `(delayMs: double, callback: function)` | uint64 handle | Execute once after delay on game thread |
 | `ExecuteAsync` | `(callback: function)` | uint64 handle | Execute on next tick (0ms, one-shot) |
+| `SetDelayedActionInterval` | `(handle: uint64, delayMs: double)` | bool | Change a running millisecond loop's interval without cancelling it; accepts 1–600000 ms. |
 | `LoopAsync` | `(delayMs: double, callback: function)` | uint64 handle | Execute repeatedly every delayMs |
 | `ExecuteInGameThread` | `(callback: function)` | void | Queue callback for game thread execution |
 | `ExecuteInGameThreadWithDelay` | `(delayMs: double, callback: function)` | uint64 handle | Execute once after delay, game thread |

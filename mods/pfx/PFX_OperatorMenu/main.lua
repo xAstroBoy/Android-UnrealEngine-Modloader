@@ -16,7 +16,7 @@
 --                          S11 sub_4A199CC (flips m+1640)
 --   • ShowDebugText/ClearDebugText (S11) — 128-char UTF-16 overlay @ m+10352
 --   • PlaySound (WPC)    — sub_4A25310(machine,&u16): raw sound-board command
---   • YUPCheatManager.ToggleROMDebug — flips GLOBAL byte @ base+0x743D7F0
+--   • YUPCheatManager.ToggleROMDebug — current-build global byte @ base+0x8F66150
 --
 -- Pressing Service ENTER (coin-door sw 8) on a WPC table enters the ROM's OWN
 -- operator/service menu on the DMD (tests, adjustments, audits — the real
@@ -33,21 +33,24 @@ Log(TAG .. ": loading v1")
 _G._OPM_GEN = (_G._OPM_GEN or 0) + 1
 local MY_GEN = _G._OPM_GEN
 
--- ── Signatures (unique, IDA-verified) + current-build RVA fallback ──────────
+-- ── Current-build signatures, uniquely matched in the extracted ELF ─────────
+-- The function identities were ported from the old ROM-machine class clusters
+-- and validated by their switch/coin-door/debug data accesses.
 local SIG = {
-  -- These two semantic anchors occur exactly once in both the prior binary
-  -- and PFXVR 1.10. The surrounding register allocation changed on update.
-  wpc_swset     = { "E8 CC 8C 52 29 00 40 B9", 0x4A2524C },
-  wpc_coindoor  = { "A8 4B 8C 52 29 00 40 B9 2C 10 40 39 2B 00 80 52 0A 68 68 38 29 05 00 51", 0x4A252A8 },
-  wpc_dbgtoggle = { "08 18 94 52 88 00 A0 72 09 68 68 38 29 01 00 52 09 68 28 38 C0 03 5F D6", 0x4A2531C },
-  wpc_playsound = { "00 C0 03 91 21 00 40 79 DD B4 FF 17", 0x4A25310 },
-  s11_swset     = { "00 78 40 F9 21 00 40 B9", 0x4A19900, -0x14 },
-  s11_coindoor  = { "28 00 40 B9 00 78 40 F9 22 10 40 39 E1 03 08 2A 8F A0 FE 17 28 00 40 B9", 0x4A199A4 },
-  s11_dbgtoggle = { "08 A0 59 39 08 01 00 52 08 A0 19 39 C0 03 5F D6", 0x4A199CC },
-  s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 68 01 00 B4 89 0E 85 52", 0x4A19B70 },
-  s11_dbgclear  = { "1F 70 28 B9 C0 03 5F D6 09 78 40 F9 28 00 80 52", 0x4A19BC4 },
+  -- +0x20 stays intact when NoTilt/Dobby has already hooked the prologue.
+  wpc_swset     = { "08 FD 62 93 08 01 0A 0B 0A 09 08 0B 08 C0 28 8B 6A 05 0A 4A", 0x5AA1FDC, -0x20 },
+  wpc_coindoor  = { "29 00 40 B9 28 00 80 52 AA 4B 8C 52 2B 10 40 39 29 05 00 51", 0x5AA2038 },
+  wpc_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 48 A6 01 F0", 0x5AA20AC },
+  wpc_playsound = { "21 00 40 79 00 C0 03 91 9C B7 FF 17", 0x5AA20A0 },
+  -- The prologue is likewise replaced after the first native capture.
+  s11_swset     = { "00 78 40 F9 21 00 40 B9 26 90 FE 97 60 7A 40 F9 81 02 40 B9", 0x5A97AA0, -0x14 },
+  s11_coindoor  = { "28 00 40 B9 00 78 40 F9 22 10 40 39 E1 03 08 2A 2A 90 FE 17", 0x5A97B44 },
+  s11_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 A8 A6 01 D0", 0x5A97B6C },
+  s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 88 01 00 B4", 0x5A97D30 },
+  s11_dbgclear  = { "88 09 89 52 1F 68 28 B8 C0 03 5F D6", 0x5A97D88 },
 }
-local RVA_ROMDBG = 0x743D7F0     -- global ROM-debug flag byte (data; gated draw)
+local RVA_ROMDBG = 0x8F66150     -- verified in current libUnreal.so via IDA
+local RVA_ROM_STATE = 0x91D7850 -- YUP method's readiness guard
 local WPC_COINBYTE = 25181       -- WPC machine coin-door switch byte (release-all)
 
 -- ── base / unharden / heap / resolve (PFXCore optional) ─────────────────────
@@ -72,10 +75,17 @@ local function resolve(name)
   -- A stale RVA may land in the middle of an unrelated function after an
   -- update. Only arm native captures when the signature resolves uniquely.
   local addr = 0
-  pcall(function()
-    local m = AOBScan(s[1], "libUnreal.so", 2)
-    if m and #m == 1 then addr = m[1].abs + (s[3] or 0) end
-  end)
+  local known = base() + s[2]
+  local anchor = known - (s[3] or 0)
+  if _G.PFXCore and _G.PFXCore.signature_at
+     and _G.PFXCore.signature_at(anchor, s[1]) then
+    addr = known
+  else
+    pcall(function()
+      local m = AOBScan(s[1], "libUnreal.so", 2)
+      if m and #m == 1 then addr = m[1].abs + (s[3] or 0) end
+    end)
+  end
   if addr == 0 then Log(TAG .. ": " .. name .. " signature unresolved; native call deferred") end
   return addr
 end
@@ -83,10 +93,21 @@ end
 -- ── State ────────────────────────────────────────────────────────────────────
 _G._OPM = _G._OPM or { wpc = 0, s11 = 0, cap = 0, buf = 0, presses = 0 }
 local ST = _G._OPM
+-- A hot reload removes this mod's capture hooks, but _G state survives. Never
+-- expose machine pointers captured by the previous hook generation.
+ST.wpc, ST.s11 = 0, 0
+if ST.capr and ST.capr ~= 0 then
+  pcall(function() MemWriteU64(ST.capr, 0); MemWriteU64(ST.capr + 8, 0) end)
+end
 
 -- capture slots (8B each) + 4 rotating 16B arg slots + 272B text block
 local function alloc_bufs()
-  if ST.cap ~= 0 and ST.buf ~= 0 then return true end
+  if type(ST.cap) == "number" and ST.cap ~= 0
+     and type(ST.buf) == "number" and ST.buf ~= 0 then
+    ST.capr = ST.capr or (ST.cap & 0x00FFFFFFFFFFFFFF)
+    ST.bufr = ST.bufr or (ST.buf & 0x00FFFFFFFFFFFFFF)
+    return true
+  end
   local ok = pcall(function()
     if ST.cap == 0 then
       local p = CallNativeBySymbol("malloc", "pp", 16)
@@ -118,10 +139,21 @@ local function install()
     end)
     return ok ~= false
   end
-  cap(resolve("wpc_swset"), "opm_wpc", ST.capr)      -- x0 = WPC machine
-  cap(resolve("s11_swset"), "opm_s11", ST.capr + 8)  -- x0 = PinMAME machine
-  ST.hooked = MY_GEN
-  Log(TAG .. ": capture hooks armed (WPC + S11 switch setters, pure C++)")
+  -- At mod load the game library can still be mapping its executable pages.
+  -- A signature miss is transient; the 1.5 s poll below must retry it. Track
+  -- each capture independently so a successful hook is never registered twice.
+  if ST.wpc_hooked_gen ~= MY_GEN and
+     cap(resolve("wpc_swset"), "opm_wpc", ST.capr) then
+    ST.wpc_hooked_gen = MY_GEN
+  end
+  if ST.s11_hooked_gen ~= MY_GEN and
+     cap(resolve("s11_swset"), "opm_s11", ST.capr + 8) then
+    ST.s11_hooked_gen = MY_GEN
+  end
+  if ST.wpc_hooked_gen == MY_GEN and ST.s11_hooked_gen == MY_GEN then
+    ST.hooked = MY_GEN
+    Log(TAG .. ": capture hooks armed (WPC + S11 switch setters, pure C++)")
+  end
 end
 
 -- A machine ptr is trusted only if its first field reads as a live pointer —
@@ -464,12 +496,22 @@ local function toggle_debug()
   return ok, cls .. " debug display toggled"
 end
 local function toggle_romdbg()
-  unharden()
-  local a = base() + RVA_ROMDBG
-  local v = 0
-  pcall(function() v = MemReadU64(a) & 0xFF end)
-  pcall(function() MemWriteU8(a, (v ~ 1) & 1) end)
-  return true, "global ROM-debug flag -> " .. tostring((v ~ 1) & 1)
+  local ok, result, message = pcall(function()
+    local b = base()
+    local rom = MemReadU64(b + RVA_ROM_STATE)
+    if not rom or rom == 0 then return false, "ROM subsystem unavailable" end
+    local state = MemReadU64(rom + 88)
+    if not state or state == 0 then return false, "ROM state unavailable" end
+    local machine = MemReadU64(state + 64)
+    if not machine or machine == 0 then return false, "ROM machine unavailable" end
+    local a = b + RVA_ROMDBG
+    local old = MemReadU8(a)
+    if old ~= 0 and old ~= 1 then return false, "unexpected ROM debug flag" end
+    if not MemWriteU8(a, old ~ 1) then return false, "ROM debug write failed" end
+    return true, "ROM debug " .. ((old ~ 1) == 1 and "on" or "off")
+  end)
+  if not ok then return false, "ROM debug failed: " .. tostring(result) end
+  return result, message
 end
 -- S11 overlay text (128 UTF-16 chars max). GLUcs2 param = {u16* @0, u32 len @8}
 local function debug_text(txt)

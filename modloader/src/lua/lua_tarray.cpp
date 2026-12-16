@@ -738,7 +738,11 @@ namespace lua_tarray
             // 1-indexed → 0-indexed
             int idx = index - 1;
             if (idx < 0 || idx >= arr_num) {
-                logger::log_warn("TARRAY", "[%d] nil: out of bounds (num=%d)", index, arr_num);
+                // Lua ipairs probes the first missing element to terminate.
+                // That is normal control flow, not a warning; logging it once
+                // per array traversal can flood disk I/O on the game thread.
+                if (idx != arr_num)
+                    logger::log_warn("TARRAY", "[%d] nil: out of bounds (num=%d)", index, arr_num);
                 return sol::nil;
             }
             if (self.element_size <= 0) {

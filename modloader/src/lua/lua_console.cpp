@@ -61,6 +61,14 @@ namespace lua_console
                 if (inst)
                     return inst;
             }
+            // The rebuilder's instance list may have been populated before the
+            // level created its controller. Query live GUObjectArray as well;
+            // the base PlayerController exact-class fallback misses Blueprint
+            // subclasses in shipping games.
+            if (reflection::find_class_ptr(pc_classes[i])) {
+                if (auto *inst = reflection::find_first_instance(pc_classes[i]))
+                    return inst;
+            }
         }
 
         // Last resort: find via reflection
@@ -167,6 +175,41 @@ namespace lua_console
     // ═══════════════════════════════════════════════════════════════════════
     // Internal: Execute console command via ProcessEvent
     // ═══════════════════════════════════════════════════════════════════════
+    static bool exec_kismet_console(const std::string &command, ue::UObject *world_context)
+    {
+        if (!world_context) return false;
+        auto *func = pe_hook::resolve_func_path("KismetSystemLibrary:ExecuteConsoleCommand");
+        if (!func)
+            func = reinterpret_cast<ue::UFunction *>(
+                reflection::find_object_by_name("ExecuteConsoleCommand"));
+        auto *cdo = rebuilder::get_cdo("KismetSystemLibrary");
+        if (!func || !cdo) return false;
+
+        const uint16_t size = ue::ufunc_get_parms_size(func);
+        if (size < 32 || size > 4096) return false;
+        int world_off = -1, command_off = -1, player_off = -1;
+        for (const auto &p : reflection::walk_properties(
+                 reinterpret_cast<ue::UStruct *>(func), false)) {
+            if (p.name == "WorldContextObject") world_off = p.offset;
+            else if (p.name == "Command") command_off = p.offset;
+            else if (p.name == "SpecificPlayer") player_off = p.offset;
+        }
+        if (world_off < 0 || world_off + 8 > size ||
+            command_off < 0 || command_off + 16 > size ||
+            player_off < 0 || player_off + 8 > size) return false;
+
+        std::vector<uint8_t> parms(size, 0);
+        std::u16string u16cmd(command.begin(), command.end());
+        u16cmd.push_back(u'\0');
+        struct FStr { const char16_t *data; int32_t num, max; };
+        FStr fs{u16cmd.c_str(), static_cast<int32_t>(u16cmd.size()),
+                static_cast<int32_t>(u16cmd.size())};
+        std::memcpy(parms.data() + world_off, &world_context, sizeof(world_context));
+        std::memcpy(parms.data() + command_off, &fs, sizeof(fs));
+        std::memcpy(parms.data() + player_off, &world_context, sizeof(world_context));
+        return invoke_console_pe(cdo, func, parms.data(), "Kismet.ExecuteConsoleCommand");
+    }
+
     static std::string exec_console_command(const std::string &command)
     {
         ue::UObject *pc = find_player_controller();
@@ -187,6 +230,10 @@ namespace lua_console
         }
         if (!func)
         {
+            if (exec_kismet_console(command, pc)) {
+                logger::log_info("CONSOLE", "Executed via Kismet: %s", command.c_str());
+                return "OK";
+            }
             // Try the engine exec path via GEngine
             if (symbols::GEngine)
             {
@@ -550,6 +597,8 @@ namespace lua_console
             g["ufunction_call"] = cg.by_kind[(int)crash_guard::Kind::UFunctionCall];
             g["mod_load"] = cg.by_kind[(int)crash_guard::Kind::ModLoad];
             g["global_skip"] = cg.by_kind[(int)crash_guard::Kind::GlobalSkip];
+            g["null_call"] = cg.by_kind[(int)crash_guard::Kind::NullCall];
+            g["vtable_repair"] = cg.by_kind[(int)crash_guard::Kind::VTableRepair];
             g["last"] = crash_guard::last_summary();
             t["crash_guard"] = g;
             return t; });
@@ -674,41 +723,8 @@ namespace lua_console
         // This bypasses all shipping guards since ConsoleCommand is a UFunction.
         lua.set_function("ExecConsoleCommand", [](const std::string &cmd_string) -> std::string
                          {
-            auto* pc = find_player_controller();
-            if (!pc) {
-                logger::log_warn("CONSOLE", "ExecConsoleCommand: no PlayerController found");
-                return "ERROR: no PlayerController";
-            }
-
-            // Find ConsoleCommand function on PlayerController
-            auto* func = pe_hook::resolve_func_path("PlayerController:ConsoleCommand");
-            if (!func) {
-                logger::log_warn("CONSOLE", "ExecConsoleCommand: ConsoleCommand UFunction not found");
-                return "ERROR: ConsoleCommand not found";
-            }
-
-            // Build params: FString Command, bool bWriteToLog
-            uint16_t parms_size = ue::ufunc_get_parms_size(func);
-            std::vector<uint8_t> parms(parms_size > 0 ? parms_size : 128, 0);
-
-            // FString = { char16_t* Data; int32 Num; int32 Max; }
-            std::u16string u16cmd(cmd_string.begin(), cmd_string.end());
-            u16cmd.push_back(u'\0');
-            struct FStr { const char16_t* data; int32_t num, max; };
-            FStr fs;
-            fs.data = u16cmd.c_str();
-            fs.num = static_cast<int32_t>(u16cmd.size());
-            fs.max = fs.num;
-            std::memcpy(parms.data(), &fs, sizeof(FStr));
-
-            if (!invoke_console_pe(pc, func, parms.data(), "ExecConsoleCommand")) {
-                return "ERROR: ProcessEvent dispatch failed";
-            }
-            logger::log_info("CONSOLE", "ExecConsoleCommand: '%s'", cmd_string.c_str());
-
-            // Try to read return value (FString result at return_offset)
-            // ConsoleCommand returns FString on some builds
-            return "OK"; });
+            return exec_console_command(cmd_string).empty()
+                ? "ERROR: console unavailable" : "OK"; });
 
         // DumpConsoleCommands — dump all known UFunction-based console commands
         // Walks ALL discovered classes looking for exec functions (EFunctionFlags::FUNC_Exec)
@@ -858,59 +874,13 @@ namespace lua_console
         // Uses ExecConsoleCommand to query, or direct property access
         lua.set_function("GetCVar", [](const std::string &cvar_name) -> std::string
                          {
-            // Try to get CVar value via console command
-            auto* pc = find_player_controller();
-            if (!pc) return "ERROR: no PC";
-
-            auto* func = pe_hook::resolve_func_path("PlayerController:ConsoleCommand");
-            if (!func) return "ERROR: no ConsoleCommand";
-
-            uint16_t parms_size = ue::ufunc_get_parms_size(func);
-            std::vector<uint8_t> parms(parms_size > 0 ? parms_size : 128, 0);
-
-            // Query: just the CVar name without a value = getter
-            std::string query = cvar_name;
-            std::u16string u16cmd(query.begin(), query.end());
-            u16cmd.push_back(u'\0');
-            struct FStr { const char16_t* data; int32_t num, max; };
-            FStr fs;
-            fs.data = u16cmd.c_str();
-            fs.num = static_cast<int32_t>(u16cmd.size());
-            fs.max = fs.num;
-            std::memcpy(parms.data(), &fs, sizeof(FStr));
-
-            if (!invoke_console_pe(pc, func, parms.data(), "GetCVar")) {
-                return "ERROR: ProcessEvent dispatch failed";
-            }
-            return "OK (value written to log)"; });
+            return exec_console_command(cvar_name).empty()
+                ? "ERROR: console unavailable" : "OK (value written to log)"; });
 
         // SetCVar — set a CVar's value by name
         lua.set_function("SetCVar", [](const std::string &cvar_name, const std::string &value) -> bool
                          {
-            auto* pc = find_player_controller();
-            if (!pc) return false;
-
-            auto* func = pe_hook::resolve_func_path("PlayerController:ConsoleCommand");
-            if (!func) return false;
-
-            uint16_t parms_size = ue::ufunc_get_parms_size(func);
-            std::vector<uint8_t> parms(parms_size > 0 ? parms_size : 128, 0);
-
-            std::string cmd = cvar_name + " " + value;
-            std::u16string u16cmd(cmd.begin(), cmd.end());
-            u16cmd.push_back(u'\0');
-            struct FStr { const char16_t* data; int32_t num, max; };
-            FStr fs;
-            fs.data = u16cmd.c_str();
-            fs.num = static_cast<int32_t>(u16cmd.size());
-            fs.max = fs.num;
-            std::memcpy(parms.data(), &fs, sizeof(FStr));
-
-            if (!invoke_console_pe(pc, func, parms.data(), "SetCVar")) {
-                return false;
-            }
-            logger::log_info("CONSOLE", "SetCVar: %s = %s", cvar_name.c_str(), value.c_str());
-            return true; });
+            return !exec_console_command(cvar_name + " " + value).empty(); });
 
         logger::log_info("LUA", "Console command + CheatManager + ViewMode + diagnostics + DumpCmds API registered");
     }

@@ -44,3 +44,30 @@ dependencies {
     // Xposed API — provided by the LSPosed framework at runtime, not bundled.
     compileOnly 'de.robv.android.xposed:api:82'
 }
+
+// Package the native build that exists now, never a stale jniLibs copy left
+// by an earlier assemble. Both ABIs are required because LSPosed can inject
+// into 64-bit and 32-bit Quest titles.
+tasks.register('syncModloaderPayload') {
+    doLast {
+        def repo = rootProject.projectDir.parentFile
+        [
+            'arm64-v8a': new File(repo, 'modloader/build/deploy/libmodloader.so'),
+            'armeabi-v7a': new File(repo, 'modloader/build32/deploy/libmodloader.so')
+        ].each { abi, source ->
+            if (!source.isFile()) {
+                throw new GradleException("Missing ${abi} native build: ${source}. Build the modloader first.")
+            }
+            def target = new File(project.projectDir, "src/main/jniLibs/${abi}/libmodloader.so")
+            target.parentFile.mkdirs()
+            if (!target.isFile() || java.nio.file.Files.mismatch(source.toPath(), target.toPath()) != -1L) {
+                java.nio.file.Files.copy(source.toPath(), target.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            }
+            if (java.nio.file.Files.mismatch(source.toPath(), target.toPath()) != -1L) {
+                throw new GradleException("Payload copy failed for ${abi}: ${target}")
+            }
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn tasks.named('syncModloaderPayload') }

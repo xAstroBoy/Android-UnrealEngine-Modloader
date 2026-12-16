@@ -32,8 +32,9 @@ namespace safe_call
 {
 
     // ═══ Thread-local state ═════════════════════════════════════════════════
-    // Each thread has its own recovery point and flags.
-    // Only one safe_call region can be active per thread at a time.
+    // Each thread has its own recovery point and flags. execute() can be
+    // nested (for example a native hook invoking a Lua native call), so the
+    // outer checkpoint must be restored when the inner call finishes.
 
     struct ThreadState
     {
@@ -74,6 +75,21 @@ namespace safe_call
         // run (and siglongjmp back here) even after a stack overflow/smash inside
         // func(). Without it the handler double-faults on the broken stack.
         crash_handler::ensure_thread_sigaltstack();
+
+        sigjmp_buf parent_jmp;
+        const int parent_active = t_state.in_safe_region;
+        const int parent_signal = t_state.recovered_signal;
+        const uintptr_t parent_fault = t_state.recovered_fault;
+        if (parent_active)
+            std::memcpy(&parent_jmp, &t_state.jmp_buf, sizeof(parent_jmp));
+        auto restore_parent = [&]()
+        {
+            if (parent_active)
+                std::memcpy(&t_state.jmp_buf, &parent_jmp, sizeof(parent_jmp));
+            t_state.recovered_signal = parent_signal;
+            t_state.recovered_fault = parent_fault;
+            t_state.in_safe_region = parent_active;
+        };
 
         // ── Layer 1: sigsetjmp for signal-based crashes ─────────────────────
         // Set up the recovery point FIRST so that if a signal fires inside
@@ -143,6 +159,7 @@ namespace safe_call
                                   static_cast<unsigned long>(result.fault_addr));
             }
 
+            restore_parent();
             return result;
         }
 
@@ -169,7 +186,7 @@ namespace safe_call
             logger::log_error("SAFECALL", "UNKNOWN EXCEPTION: %s", context.c_str());
         }
 
-        t_state.in_safe_region = 0;
+        restore_parent();
         return result;
     }
 
