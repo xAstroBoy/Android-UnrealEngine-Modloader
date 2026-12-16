@@ -256,21 +256,41 @@ local function wpc_add(amount)
 end
 
 -- ── ZEN engine ──────────────────────────────────────────────────────────────
+-- PFX VR 1.13: the obfuscated total at sb+0x58 is XORed with a PER-OBJECT key
+-- stored right before it at sb+0x50 (verified live: 0xB282C269B469830E ^
+-- 0xB282C269B4699C4E = 8000 = HUD score). No global key / RVA needed.
+local SB_KEY = SB_TOTAL - 8
+local function zen_key()
+  local key = MemReadU64(ST.sb + SB_KEY)
+  if key ~= 0 then
+    local v = MemReadU64(ST.sb + SB_TOTAL) ~ key
+    if v >= 0 and v <= 999999999999999 then return key end
+  end
+  -- older builds: global key
+  local ok, g = pcall(function() return MemReadU64(base() + RVA_XORKEY) end)
+  if ok and g then
+    local v = MemReadU64(ST.sb + SB_TOTAL) ~ g
+    if v >= 0 and v <= 999999999999999 then return g end
+  end
+  return nil
+end
 local function zen_total()
-  if not heap(ST.sb) then return nil end
-  local key = MemReadU64(base() + RVA_XORKEY)
-  local value = (MemReadU64(ST.sb + SB_TOTAL) ~ key)
-  -- A captured object is not proof that its layout is a Zen scoreboard. This
-  -- build can produce a negative decoded value from the old offsets.
-  if value < 0 or value > 999999999999999 then return nil end
-  return value
+  if not heap(ST.sb) or not live_object(ST.sb) then return nil end
+  local key = zen_key()
+  if not key then return nil end
+  return MemReadU64(ST.sb + SB_TOTAL) ~ key
 end
 local function zen_add(amount)
   if not heap(ST.sb) then return false, "no ScoreBoard yet — score once" end
-  if zen_total() == nil then return false, "Zen score layout unverified for this build" end
-  -- The previously identified add_wrap/add_core pair does not implement the
-  -- score path in the current libUnreal.so. Never invoke it as a score setter.
-  return false, "Zen native score function requires re-identification"
+  local key = zen_total() and zen_key()
+  if not key then return false, "Zen score layout unverified for this build" end
+  unharden()
+  local before = MemReadU64(ST.sb + SB_TOTAL) ~ key
+  local nv = before + amount
+  if nv < 0 then nv = 0 end
+  MemWriteU64(ST.sb + SB_TOTAL, nv ~ key)
+  local after = zen_total() or before
+  return after == nv, string.format("ZEN %s%d | %d -> %d", amount >= 0 and "+" or "", amount, before, after)
   --[[
   local addwrap = resolve("add_wrap")
   if not addwrap or addwrap == 0 then return false, "Zen score function unresolved for this build" end
