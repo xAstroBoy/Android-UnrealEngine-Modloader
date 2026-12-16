@@ -383,6 +383,67 @@ local function rom_add(amount)
     amount >= 0 and "+" or "", amount, cur, nv, c.rows, c.nb * 2)
 end
 
+-- ── WILLIAMS SYSTEM-11 via the OS RAM layout (no display-manager capture) ────
+-- PFX VR 1.13 never fires the rom_refresh shape, so rm (display manager) is
+-- never captured. The S11 OS keeps the 4 player scores as 4-byte packed BCD at
+-- guest $0200 + 4*player and the score being shown at $0220 (verified live on
+-- Radical: both read 00 10 10 20 = 101,020 = DMD). The memModel (mm) IS captured,
+-- so map guest RAM through its banks. Gate on OperatorMenu identifying the
+-- running table as S11 (mm alone is also captured by hub cabinet previews) and
+-- on every byte being valid BCD.
+local S11_SCORES, S11_PLAYERS, S11_NB = 0x200, 4, 4
+local function bcd_valid(addr, nb)
+  for i = 0, nb - 1 do
+    local b = MemReadU8(addr + i)
+    local hi, lo = b >> 4, b & 0xF
+    if (hi > 9 and hi ~= 0xF) or (lo > 9 and lo ~= 0xF) then return false end
+  end
+  return true
+end
+local function s11ram_ctx()
+  if not heap(ST.mm) then return nil end
+  local op = rawget(_G, "PFX_Operator")
+  local okm, m = pcall(function() return op and op.mode and op.mode() end)
+  if not okm or m ~= "S11" then return nil end
+  local c = { shift = MemReadU64(ST.mm + MM_SHIFT) & 0xFF, banks = MemReadU64(ST.mm + MM_BANKS) }
+  if c.shift < 8 or c.shift > 20 or not heap(c.banks) then return nil end
+  local players = {}
+  for p = 0, S11_PLAYERS - 1 do
+    local a = rom_bufaddr(c, S11_SCORES + 4 * p)
+    if a == 0 or not bcd_valid(a, S11_NB) then return nil end
+    players[p] = a
+  end
+  -- $0220 is NOT a shown-score copy (read 0 while P1 = 30,000 live). Single
+  -- player: P1. Multiplayer: the player whose score last changed.
+  ST.s11_last = ST.s11_last or {}
+  local active = ST.s11_active or 0
+  for p = 0, S11_PLAYERS - 1 do
+    local v = bcd_read(players[p], S11_NB)
+    if ST.s11_last[p] ~= nil and v ~= ST.s11_last[p] then active = p end
+    ST.s11_last[p] = v
+  end
+  ST.s11_active = active
+  return { shown = players[active], player = players[active], active = active }
+end
+local function s11ram_score()
+  local c = s11ram_ctx(); if not c then return nil end
+  return bcd_read(c.player, S11_NB)
+end
+local function s11ram_add(amount)
+  local c = s11ram_ctx(); if not c then return false, "no S11 RAM" end
+  unharden()
+  local cur = bcd_read(c.player, S11_NB)
+  local cap = 1
+  for _ = 1, S11_NB * 2 do cap = cap * 10 end
+  local nv = cur + amount
+  if nv < 0 then nv = 0 end
+  if nv >= cap then nv = cap - 1 end
+  bcd_write(c.player, nv, S11_NB)
+  ST.s11_last[c.active] = nv
+  return true, string.format("S11 %s%d | %d -> %d (player %d)",
+    amount >= 0 and "+" or "", amount, cur, nv, c.active + 1)
+end
+
 -- ── Public add (auto-routes: WPC -> System-11 -> Zen, falling through) ───────
 -- forward declaration: add() (below) calls total() in its subtract-clamp path, but
 -- total() is defined further down. Without this local, that call hit the nil GLOBAL
@@ -403,12 +464,14 @@ local function add(amount)
   end
   if is_wpc() then local ok, m = wpc_add(amount); if ok then return ok, m end end
   if is_rom() then local ok, m = rom_add(amount); if ok then return ok, m end end
+  if s11ram_ctx() then local ok, m = s11ram_add(amount); if ok then return ok, m end end
   return zen_add(amount)
 end
 total = function()
   refresh_captures()
   if is_wpc() then local t = wpc_total(); if t and t > 0 then return t end end
   if is_rom() then local t = rom_score(); if t then return t end end
+  local s = s11ram_score(); if s then return s end
   return zen_total()
 end
 -- Set the score to an exact value by adding the delta through the same game-native
@@ -421,7 +484,8 @@ local function set(value)
   return add(value - cur)
 end
 local function mode()
-  if is_wpc() then return "WPC" elseif is_rom() then return "S11" else return "ZEN" end
+  refresh_captures()
+  if is_wpc() then return "WPC" elseif is_rom() or s11ram_ctx() then return "S11" else return "ZEN" end
 end
 
 unharden()
@@ -444,8 +508,8 @@ _G.PFX_ScoreControl = {
   set        = set,
   total      = total,
   mode       = mode,
-  ready      = function() return is_wpc() or is_rom() or zen_total() ~= nil end,
-  is_rom     = function() return is_wpc() or is_rom() end,
+  ready      = function() refresh_captures(); return is_wpc() or is_rom() or s11ram_ctx() ~= nil or zen_total() ~= nil end,
+  is_rom     = function() refresh_captures(); return is_wpc() or is_rom() or s11ram_ctx() ~= nil end,
 }
 
 -- ── Bridge commands ─────────────────────────────────────────────────────────

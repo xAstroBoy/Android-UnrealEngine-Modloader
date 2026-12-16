@@ -102,8 +102,10 @@ local click_stats = { hits=0, actions=0, misses=0, last_id="", last_src="" }
 -- ACTIONS
 -- ============================================================================
 -- == Score stepper state (compact: one Amount selector + / - buttons) ========─
-local SCORE_AMOUNTS = { {"1M", 1000000}, {"10M", 10000000}, {"100M", 100000000}, {"1B", 1000000000}, {"10B", 10000000000}, {"100B", 100000000000} }
-local score_sel = 2   -- default: 10M
+-- 10K/100K: Williams System 11 displays drop digits above ~1M, so bigger
+-- steps are invisible there (and S11 BCD caps at 99,999,999).
+local SCORE_AMOUNTS = { {"10K", 10000}, {"100K", 100000}, {"1M", 1000000}, {"10M", 10000000}, {"100M", 100000000}, {"1B", 1000000000}, {"10B", 10000000000}, {"100B", 100000000000} }
+local score_sel = 2   -- default: 100K
 local native_cat_sel, native_action_sel = 1, 1
 local function native_category()
     local api = rawget(_G, "PFX_NativeCheats")
