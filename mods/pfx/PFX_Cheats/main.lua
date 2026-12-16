@@ -41,8 +41,15 @@ local BIG_BALL_SCALE   = 2.50
 -- keeps the pivot + collision usable. Clamp the slider to this sane band too.
 local FLIPPER_SCALE_X  = 1.60   -- was 10.00 (broke flippers)
 local FLIPPER_SCALE_MAX = 2.50  -- hard cap so a slider/command can't re-break them
-local FLIPPER_SCALE_Y  = 1.0    -- keep width unchanged
-local FLIPPER_SCALE_Z  = 1.0    -- keep height unchanged
+local FLIPPER_SCALE_DEFAULT = 1.60
+-- Local axis of the rendered obj_flipper mesh that is its LENGTH. Verified live
+-- on Radical (PFX VR 1.13): Y only thickened the flipper, X lengthened it.
+local FLIPPER_LENGTH_AXIS = "X"
+local function flipper_scale_vec(s)
+    local v = { X = 1.0, Y = 1.0, Z = 1.0 }
+    v[FLIPPER_LENGTH_AXIS] = s
+    return v
+end
 
 -- Cache of original BoxComponent half-extents (populated on first scale).
 -- Allows restoring the exact original collision shape before each re-scale
@@ -503,8 +510,10 @@ local function collect_flipper_actors()
             out[#out + 1] = a
         end
 
-        -- Pass 1: prefer the plain flipper actors; on this table they carry the
-        -- collider path and their Y scale widens both the render and physics.
+        -- Pass 1: the obj_flipper_* actors are the RENDERED flipper meshes. They are
+        -- attached to the plain flipper_* pivot actors, which carry no visible mesh
+        -- (WasRecentlyRendered=false on PFX VR 1.13). Flipper physics is native YUP,
+        -- so UE actor scale is visual only: scale the actors the player sees.
         for _, a in ipairs(actors) do
             if is_live(a) then
                 local n = ""
@@ -513,9 +522,7 @@ local function collect_flipper_actors()
                 pcall(function() fn = tostring(a:GetFullName() or "") end)
                 local nn = n:lower()
                 if fn:find(level_prefix, 1, true)
-                    and nn:find("flipper_", 1, true)
-                    and not nn:find("obj_", 1, true)
-                    and not nn:find("sensor_", 1, true)
+                    and nn:find("obj_flipper_", 1, true)
                 then
                     add_visible_flipper(a, n, fn)
                 end
@@ -524,8 +531,7 @@ local function collect_flipper_actors()
 
         if #out > 0 then return end
 
-        -- Pass 2: fallback to the obj_flipper proxies only if the plain flippers
-        -- are not exposed by the current table.
+        -- Pass 2: tables without obj_flipper proxies render the plain flipper_* actors.
         for _, a in ipairs(actors) do
             if is_live(a) then
                 local n = ""
@@ -535,7 +541,8 @@ local function collect_flipper_actors()
 
                 local nn = n:lower()
                 if fn:find(level_prefix, 1, true)
-                    and nn:find("obj_flipper_", 1, true)
+                    and nn:find("flipper_", 1, true)
+                    and not nn:find("sensor_", 1, true)
                 then
                     add_visible_flipper(a, n, fn)
                 end
@@ -871,6 +878,38 @@ local function apply_ball_radius(scale)
     return n
 end
 
+-- VISUAL ball size. The game rewrites the ball ACTOR transform (scale 1) every
+-- tick from the native sim, so actor scale never shows. The child mesh
+-- components keep a written RelativeScale3D (verified live on 1.13), so scale
+-- those via the property — UFunction FVector setters are no-ops through Call().
+local function apply_ball_visual(scale)
+    local balls = collect_live_balls()
+    if not balls or #balls == 0 then
+        local one = find_active_ball()
+        balls = one and { one } or {}
+    end
+    local mcls = FindClass("StaticMeshComponent")
+    if not mcls then return 0 end
+    local n = 0
+    for _, ball in ipairs(balls) do
+        if is_live(ball) then
+            pcall(function()
+                local comps = ball:Call("K2_GetComponentsByClass", mcls)
+                if not comps then return end
+                for i = 1, #comps do
+                    local mc = comps[i]
+                    local cur = mc:Get("RelativeScale3D")
+                    if cur and math.abs(cur.X - scale) > 0.01 then
+                        mc:Set("RelativeScale3D", { X = scale, Y = scale, Z = scale })
+                    end
+                    n = n + 1
+                end
+            end)
+        end
+    end
+    return n
+end
+
 -- Keep enforcing the radius (new balls spawn at the default size, and we want the
 -- toggle to survive multiball/respawns). Cheap memory writes; runs only while big.
 local big_ball_loop_on = false
@@ -883,6 +922,7 @@ local function start_big_ball_loop()
             return true
         end
         pcall(function() apply_ball_radius(BIG_BALL_SCALE) end)
+        pcall(function() apply_ball_visual(BIG_BALL_SCALE) end)
         return false
     end)
 end
@@ -893,28 +933,12 @@ local function apply_big_ball()
     -- 1) PHYSICS: the part that actually changes ball size and persists.
     local radius_n = apply_ball_radius(target_scale)
 
-    -- 2) VISUAL: best-effort skin scale so it also looks bigger (may be re-synced).
-    local balls = collect_live_balls()
-    if not balls or #balls == 0 then
-        local one = find_active_ball()
-        if one then balls = { one } else balls = {} end
-    end
-    local ok_count = 0
-    for _, ball in ipairs(balls) do
-        -- ball_C is a visual skin. Its root is a SceneComponent, so forcing
-        -- PrimitiveComponent collision on every child (including Niagara FX)
-        -- was invalid and could recurse into the active FingerMode callback.
-        if is_live(ball) then
-            local ok = pcall(function()
-                ball:Call("SetActorScale3D", {X=target_scale,Y=target_scale,Z=target_scale})
-            end)
-            if ok then ok_count = ok_count + 1 end
-        end
-    end
+    -- 2) VISUAL: scale the ball's mesh components (the actor scale is re-synced).
+    local ok_count = apply_ball_visual(target_scale)
 
     stats.big_ball_applies = stats.big_ball_applies + radius_n
     if radius_n > 0 then
-        return true, string.format("radius x%.2f on %d balls (skin actors=%d)", target_scale, radius_n, ok_count)
+        return true, string.format("radius x%.2f on %d balls (mesh comps=%d)", target_scale, radius_n, ok_count)
     end
     if ok_count > 0 then
         return true, "skin scale=" .. string.format("%.2f", target_scale) .. " (no physics: S not captured yet)"
@@ -930,87 +954,30 @@ local function apply_large_flippers()
     end
 
     local sx = cheats.large_flippers and FLIPPER_SCALE_X or 1.0
+    local scale = flipper_scale_vec(sx)
 
+    -- Write the root's RelativeScale3D property directly. The game rotates the
+    -- parent pivot every tick but never rewrites this child scale, so the
+    -- property write persists and propagates on the next transform update.
+    -- (UFunction setters taking an FVector, e.g. SetActorScale3D, are no-ops
+    -- through Call() on this build — see the loader struct-param fix.)
     local ok_count = 0
     for _, f in ipairs(flippers) do
         if is_live(f) then
-            local applied_actor = false
-            local actor_name = ""
-            local root_name = nil
-            pcall(function() actor_name = tostring(f:GetName() or "") end)
-
-            local actor_scale = { X = 1.0, Y = sx, Z = 1.0 }
-
-            -- Scale the actor itself on Y so the collider follows the same width
-            -- change as the visible mesh.
-            pcall(function() f:Call("SetActorScale3D", actor_scale) end)
-            pcall(function() f:Call("SetActorEnableCollision", true) end)
-
-            -- Keep the root/world transform in sync with the actor scale.
             pcall(function()
                 local root = f:Call("K2_GetRootComponent")
-                if root then
-                    root_name = root:GetName()
-                    root:Set("RelativeScale3D", actor_scale)
-                    root:Call("SetWorldScale3D", actor_scale)
-                    root:Call("UpdateComponentToWorld")
-                    root:Call("UpdateBounds")
-                    root:Call("MarkRenderTransformDirty")
-                    root:Call("MarkRenderStateDirty")
+                if not root then return end
+                root:Set("RelativeScale3D", scale)
+                local actual = root:Get("RelativeScale3D")
+                if actual and math.abs(actual[FLIPPER_LENGTH_AXIS] - sx) < 0.02 then
+                    ok_count = ok_count + 1
                 end
             end)
-
-            -- Keep mesh components at their cached LOCAL base scale.
-            -- Actor Y scale already applies the intended width and keeps
-            -- collider + visuals in sync. Multiplying mesh Y here would
-            -- compound world scale (e.g. actor 10 * mesh 10 => 100).
-            pcall(function()
-                local mcls = FindClass("StaticMeshComponent")
-                if not mcls then return end
-                local comps = f:Call("K2_GetComponentsByClass", mcls)
-                if not comps then return end
-                for i = 1, #comps do
-                    local mc = comps[i]
-                    if is_live(mc) then
-                        local n = ""
-                        pcall(function() n = tostring(mc:GetName() or "") end)
-                        if n == "" then n = tostring(i) end
-                        local key = actor_name .. "::" .. n
-                        if not flipper_mesh_scales_cache[key] then
-                            pcall(function()
-                                local rs = mc:Get("RelativeScale3D")
-                                if rs then
-                                    flipper_mesh_scales_cache[key] = { X = rs.X, Y = rs.Y, Z = rs.Z }
-                                end
-                            end)
-                        end
-                        local base = flipper_mesh_scales_cache[key]
-                        if base and n ~= root_name then
-                            local mx, my, mz = base.X, base.Y, base.Z
-                            pcall(function() mc:Set("RelativeScale3D", { X = mx, Y = my, Z = mz }) end)
-                            pcall(function() mc:Call("UpdateComponentToWorld") end)
-                            pcall(function() mc:Call("UpdateBounds") end)
-                            pcall(function() mc:Call("MarkRenderTransformDirty") end)
-                            pcall(function() mc:Call("MarkRenderStateDirty") end)
-                        end
-                    end
-                end
-            end)
-
-            pcall(function()
-                local root = f:Call("K2_GetRootComponent")
-                local actual = root and root:Get("RelativeScale3D")
-                applied_actor = actual and math.abs(actual.Y - sx) < 0.02 or false
-            end)
-
-            if applied_actor then
-                ok_count = ok_count + 1
-            end
         end
     end
 
     stats.flipper_applies = stats.flipper_applies + ok_count
-    return ok_count > 0, string.format("flippers scaled=%d @(1.00,%.2f,1.00)", ok_count, sx)
+    return ok_count > 0, string.format("flippers scaled=%d %s=%.2f", ok_count, FLIPPER_LENGTH_AXIS, sx)
 end
 
 local function schedule_large_flipper_reapply_burst()
@@ -1025,14 +992,15 @@ local function schedule_large_flipper_reapply_burst()
     end
 end
 
--- The table animation restores the mesh root to unit scale on its next tick.
--- Hold only the four cached live roots at the requested scale; never perform a
--- UObject scan in this loop. Table-start hooks refresh the cache separately.
+-- The rendered obj_flipper roots keep a written scale (verified live), so this
+-- is only a cheap safety net for table restarts that rebuild the actors. It
+-- touches the four cached roots; never a UObject scan. Was a 16 ms loop that
+-- cost up to ~2 s of game-thread time per 15 s.
 local flipper_hold_active = false
 local function start_flipper_hold()
     if flipper_hold_active then return end
     flipper_hold_active = true
-    LoopAsync(16, function()
+    LoopAsync(500, function()
         if _G._PFX_CHEATS_GEN ~= CHEATS_GEN or not cheats.large_flippers then
             flipper_hold_active = false
             return true
@@ -1045,8 +1013,8 @@ local function start_flipper_hold()
                     local root = f:Call("K2_GetRootComponent")
                     if root then
                         local scale = root:Get("RelativeScale3D")
-                        if scale and math.abs(scale.Y - FLIPPER_SCALE_X) > 0.01 then
-                            root:Set("RelativeScale3D", {X=1.0,Y=FLIPPER_SCALE_X,Z=1.0})
+                        if scale and math.abs(scale[FLIPPER_LENGTH_AXIS] - FLIPPER_SCALE_X) > 0.01 then
+                            root:Set("RelativeScale3D", flipper_scale_vec(FLIPPER_SCALE_X))
                         end
                     end
                 end)
@@ -1069,6 +1037,11 @@ end
 
 local function cheats_set_large_flippers(enable)
     cheats.large_flippers = not not enable
+    -- A length slider at 1.0 left FLIPPER_SCALE_X at 1.0, so turning the toggle
+    -- on afterwards "succeeded" with no visible change. Enabling always means bigger.
+    if cheats.large_flippers and FLIPPER_SCALE_X <= 1.0 then
+        FLIPPER_SCALE_X = FLIPPER_SCALE_DEFAULT
+    end
     if not cheats.large_flippers then
         -- HARD RESET: drop the actor cache so we re-find the CURRENT flippers before
         -- restoring scale 1.0. A stale cache (2s TTL) could miss flippers recreated by a
@@ -1110,7 +1083,7 @@ local function cheats_reset_scale()
     cheats.big_ball = false
     cheats.large_flippers = false
     flipper_actor_cache.actors = nil        -- re-find current flippers before restoring
-    FLIPPER_SCALE_X = 1.60                   -- back to the safe default
+    FLIPPER_SCALE_X = FLIPPER_SCALE_DEFAULT  -- back to the safe default
     local bok, bmsg = apply_big_ball()
     local fok, fmsg = apply_large_flippers()
     return (bok and fok), "reset ball=" .. tostring(bmsg) .. " flippers=" .. tostring(fmsg)
@@ -1143,12 +1116,25 @@ end
 -- and call SkipPrepareGameEnd() to cancel drain sequences.
 -- ============================================================================
 
--- Pre-hook: intercept state change BEFORE the BP graph handles it
-pcall(function()
-    RegisterHook("PFXGameflowObject_PlayTable:OnGameStateChanged", function(ctx, state_raw)
+-- GFO_PlayTable_C OVERRIDES OnGameStateChanged/OnGameEnd with its own UFunctions,
+-- so ProcessEvent dispatches the Blueprint override and a hook on the parent
+-- PFXGameflowObject_PlayTable function never fires (states_seen stayed 0 on
+-- PFX VR 1.13 for a whole session). Hook both; a short window de-duplicates a
+-- transition reported through both functions.
+local last_state_evt = { t = -1, s = -1 }
+local function first_report(state)
+    local now = os.clock()
+    if state == last_state_evt.s and (now - last_state_evt.t) < 0.05 then return false end
+    last_state_evt.t, last_state_evt.s = now, state
+    return true
+end
+local last_end_evt = -1
+
+local function on_game_state_changed(ctx, state_raw)
         V("OnGameStateChanged hook fired")
         local newState = 0
         pcall(function() newState = ReadU8(state_raw) end)
+        if not first_report(newState) then return end
         stats.state_changes = stats.state_changes + 1
 
         if cheats.log_game_states then
@@ -1172,9 +1158,14 @@ pcall(function()
         -- Reapply scale cheats after state transitions / ball respawns
         if cheats.big_ball then pcall(apply_big_ball) end
         if cheats.large_flippers then pcall(apply_large_flippers) end
+end
+
+for _, cls in ipairs({ "GFO_PlayTable_C", "PFXGameflowObject_PlayTable" }) do
+    local ok = pcall(function()
+        RegisterHook(cls .. ":OnGameStateChanged", on_game_state_changed)
     end)
-    Log(TAG .. ": OnGameStateChanged hook registered")
-end)
+    Log(TAG .. ": OnGameStateChanged hook on " .. cls .. ": " .. tostring(ok))
+end
 
 pcall(function()
     RegisterHook("GFO_PlayTable_C:OnTableRestart__DelegateSignature", function()
@@ -1222,10 +1213,14 @@ end)
 
 -- Post-hook on OnGameEnd: if ball save enabled and game ends, restart
 -- (catches cases where drain slipped through state hook)
+for _, cls in ipairs({ "GFO_PlayTable_C", "PFXGameflowObject_PlayTable" }) do
 pcall(function()
-    RegisterHook("PFXGameflowObject_PlayTable:OnGameEnd", function(ctx)
+    RegisterHook(cls .. ":OnGameEnd", function(ctx)
         V("OnGameEnd hook fired, ballsave=%s", tostring(cheats.infinite_ball_save))
         if not cheats.infinite_ball_save then return end
+        local now = os.clock()
+        if (now - last_end_evt) < 0.05 then return end
+        last_end_evt = now
         local pt = nil
         pcall(function() pt = ctx end)
         if pt and is_live(pt) then
@@ -1236,8 +1231,9 @@ pcall(function()
             end
         end
     end)
-    Log(TAG .. ": OnGameEnd hook registered")
+    Log(TAG .. ": OnGameEnd hook registered on " .. cls)
 end)
+end
 
 -- ============================================================================
 -- WRIST MENU INJECTION (stub — hooks BP_WristMenu_C when it opens in-game)

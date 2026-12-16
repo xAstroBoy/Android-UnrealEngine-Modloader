@@ -2750,8 +2750,12 @@ namespace lua_uobject
                             if (!candidate || !ue::is_mapped_ptr(candidate) ||
                                 !ue::is_valid_uobject(reinterpret_cast<ue::UObject *>(candidate)))
                                 return false;
-                            int32_t sz = ue::read_field<int32_t>(candidate,
-                                engine_versions::ustruct_layout::PROPERTIES_SIZE);
+                            // Runtime-detected offset: UE5 builds shift the UStruct
+                            // tail (PFX VR 1.13: ChildProperties +0x58, PropertiesSize
+                            // +0x60). The compile-time engine_versions constant (0x58)
+                            // read the wrong field, rejected EVERY struct param and
+                            // turned e.g. SetActorScale3D({X,Y,Z}) into a silent no-op.
+                            int32_t sz = ue::ustruct_get_properties_size(candidate);
                             return sz > 0 && sz <= pi.element_size;
                         };
                         uint32_t inner_off = ue::fprop::STRUCT_INNER_STRUCT_OFF();
@@ -2772,13 +2776,17 @@ namespace lua_uobject
                             }
                         }
                     }
+                    if (!inner_struct)
+                    {
+                        logger::log_warn("CALL", "%s::%s: StructProperty '%s' inner UStruct not found — call skipped",
+                                         class_name.c_str(), func_name.c_str(), pi.name.c_str());
+                        return sol::nil;
+                    }
                     if (inner_struct)
                     {
                         // Validate inner_struct: PropertiesSize must match param element_size.
-                        int32_t props_size = ue::read_field<int32_t>(
-                            inner_struct, engine_versions::ustruct_layout::PROPERTIES_SIZE);
-                        ue::FField *child_props = ue::read_field<ue::FField *>(
-                            inner_struct, engine_versions::ustruct_layout::CHILD_PROPERTIES);
+                        int32_t props_size = ue::ustruct_get_properties_size(inner_struct);
+                        ue::FField *child_props = ue::ustruct_get_child_properties(inner_struct);
 
                         // UStruct::PropertiesSize excludes trailing alignment padding in
                         // some builds; the UFunction parameter slot can be larger.
@@ -2853,7 +2861,11 @@ namespace lua_uobject
                         return sol::nil;
                 }
                 else
+                {
+                    logger::log_warn("CALL", "%s::%s: StructProperty '%s' needs a UStruct or table argument — call skipped",
+                                     class_name.c_str(), func_name.c_str(), pi.name.c_str());
                     return sol::nil;
+                }
 
                 // NOTE: TArray deep-copy removed — using malloc() for copies that
                 // UE's frame destructor frees via FMemory::Free() causes heap corruption

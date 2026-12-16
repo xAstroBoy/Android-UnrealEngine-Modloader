@@ -210,7 +210,25 @@ end
 -- the authentic ROM score changes, so the table DMD AND the central HUD move as
 -- ONE (both derive from it — verified A0+B0 == displayed total). No per-table
 -- address hunting, no pinning: a single game-native call, works on every WPC table.
-local function is_wpc() return heap(ST.wpc) end
+-- A capture slot keeps the LAST machine seen. After leaving a WPC table (or a
+-- hub WPC preview being torn down) it still holds the freed machine, whose
+-- memory is reused: on Radical (S11) that produced a "WPC" total of
+-- 1054175804228. Trust it only while the scoreboard's first qword is still a
+-- live pointer (module vtable or owned heap object); otherwise drop it.
+local function live_object(p)
+    if not heap(p) then return false end
+    local first = 0
+    if not pcall(function() first = MemReadU64(p) end) then return false end
+    local b = base()
+    return (first > b and first < b + 0x10000000) or heap(first)
+end
+local function is_wpc()
+    if not heap(ST.wpc) then return false end
+    if live_object(ST.wpc - WPC_SB_OFF) then return true end
+    ST.wpc = 0
+    if ST.slot then pcall(function() MemWriteU64(ST.slot.wpc, 0) end) end
+    return false
+end
 local function wpc_sb()
   if not heap(ST.wpc) then return 0 end
   local sb = ST.wpc - WPC_SB_OFF

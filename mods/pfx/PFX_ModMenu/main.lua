@@ -786,25 +786,23 @@ local function build_mod_panel_on(w)
             end
 
         elseif a.toggle then
-            -- WBP_OptionsEntry_C Type=1 — native OFF/ON carousel
+            -- WBP_OptionsEntry_C Type=0 — the game's own Off/On checkbox row (every
+            -- native on/off setting on PFX VR 1.13 is Type=0 with Options [Off, On];
+            -- Type=1 is the carousel and our Type=1 rows rendered with the switcher
+            -- Hidden = label only, no checkbox). Configure BEFORE AddChild so
+            -- PreConstruct lays out the right sub-widgets. The class default
+            -- Options are already [Off, On].
             local entry = nil
             pcall(function() entry = CreateWidget("WBP_OptionsEntry_C", pc) end)
             if is_live(entry) then
-                pcall(function() llc:Call("AddChild", entry) end)
-                pcall(function() entry:Set("Type", 1) end)
-                pcall(function() entry:Set("Title", get_action_label(idx)) end)
                 local init_idx = action_toggle_state(idx) and 1 or 0
-                pcall(function()
-                    local os = entry:Get("OptionSwitcher")
-                    if is_live(os) then
-                        pcall(function() os:Call("SetOptions", {"OFF", "ON"}) end)
-                        pcall(function() os:Call("SetSelectedIndex", init_idx) end)
-                        pcall(function() os:Set("SelectedIndex", init_idx) end)
-                    end
-                end)
+                pcall(function() entry:Set("Type", 0) end)
+                pcall(function() entry:Set("Title", get_action_label(idx)) end)
                 pcall(function() entry:Set("SelectedOptionIndex", init_idx) end)
+                pcall(function() llc:Call("AddChild", entry) end)
                 pcall(function() entry:Call("SetupEntry") end)
                 pcall(function() entry:Call("PreInitButtons") end)
+                pcall(function() entry:Set("SelectedOptionIndex", init_idx) end)
                 pcall(function() entry:Call("UpdateSelection") end)
                 reg_widget(entry, idx)
             else
@@ -1143,7 +1141,50 @@ LoopAsync(5000, function()
     return false
 end)
 
--- == WBP_OptionsEntry_C TOGGLE (carousel Type=1) ============================─
+-- == WBP_OptionsEntry_C TOGGLE (checkbox Type=0) ============================─
+-- The game's HandleButtonClicked flips SelectedOptionIndex, then persists it
+-- through ApplySettingValue*/ApplyCachedValue against the entry's setting id.
+-- Our rows have no real setting behind them: block those for mod rows only so
+-- a mod toggle can never overwrite a real game setting.
+local function is_mod_entry(ctx)
+    local addr = widget_address(ctx)
+    return (addr ~= 0 and addr_to_idx[addr]) or name_to_idx[ctx_name(ctx)]
+end
+for _, fn_name in ipairs({ "ApplySettingValueInt", "ApplySettingValueFloat", "ApplyCachedValue" }) do
+    pcall(function()
+        RegisterPreHook("WBP_OptionsEntry_C:" .. fn_name, function(self)
+            local idx = is_mod_entry(self)
+            if idx and ACTIONS[idx] and (ACTIONS[idx].toggle or ACTIONS[idx].selector) then
+                return "BLOCK"
+            end
+        end)
+    end)
+end
+
+pcall(function()
+    RegisterHook("WBP_OptionsEntry_C:HandleButtonClicked", function(ctx)
+        local addr = widget_address(ctx)
+        local nm = ctx_name(ctx)
+        if syncing_guard[addr ~= 0 and addr or nm] then return end
+        local idx = addr_to_idx[addr] or name_to_idx[nm]
+        local a = idx and ACTIONS[idx]
+        if not (a and a.toggle) then return end
+        local entry = ctx_obj(ctx)
+        local opt_idx = 0
+        pcall(function() opt_idx = tonumber(entry:Get("SelectedOptionIndex")) or 0 end)
+        local new_state = (opt_idx == 1)
+        if new_state ~= action_toggle_state(idx) then
+            click_stats.actions = click_stats.actions + 1
+            click_stats.last_id, click_stats.last_src = a.id, "checkbox"
+            local result = "?"
+            pcall(function() result = tostring(a.fn(new_state) or a.id) end)
+            Log(TAG .. ": [checkbox] [" .. a.id .. "] " .. (new_state and "ON" or "OFF") .. " -> " .. result)
+        end
+        sync_switcher_widget(idx, entry)
+    end)
+end)
+
+-- == WBP_OptionsEntry_C carousel (Type=1 selectors) =========================─
 local ok5, err5 = pcall(function()
     RegisterHook("WBP_OptionsEntry_C:HandleSwitcherValueChanged", function(ctx)
         local nm = ctx_name(ctx)
