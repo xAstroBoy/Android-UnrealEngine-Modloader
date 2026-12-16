@@ -170,6 +170,18 @@ namespace lua_ue4ss_types
     // UClass usertype
     // ═══════════════════════════════════════════════════════════════════════
 
+    // UClassMethods take their argument as sol::object, never `const LuaUObject&`:
+    // with sol2 safety off, nil (e.g. GetClass() on a dead object) or another
+    // userdata type binds as a null/reinterpreted reference and the walker then
+    // dereferences garbage on the game thread. Resolve + validate here instead.
+    static ue::UObject *uclass_arg(const sol::object &o)
+    {
+        if (!o.valid() || o.get_type() != sol::type::userdata || !o.is<lua_uobject::LuaUObject>())
+            return nullptr;
+        ue::UObject *p = o.as<const lua_uobject::LuaUObject &>().ptr;
+        return (p && reflection::is_readable_ptr(p)) ? p : nullptr;
+    }
+
     void register_uclass_type(sol::state &lua)
     {
         // UClass inherits all UObject methods + adds its own
@@ -177,11 +189,12 @@ namespace lua_ue4ss_types
         sol::table t = lua.create_named_table("UClassMethods");
 
         // GetCDO(classObj) → UObject
-        t.set_function("GetCDO", [](sol::this_state ts, const lua_uobject::LuaUObject &self) -> sol::object
+        t.set_function("GetCDO", [](sol::this_state ts, sol::object self_o) -> sol::object
                        {
         sol::state_view lua(ts);
-        if (!self.ptr) return sol::nil;
-        std::string name = reflection::get_short_name(self.ptr);
+        ue::UObject *selfp = uclass_arg(self_o);
+        if (!selfp) return sol::nil;
+        std::string name = reflection::get_short_name(selfp);
         ue::UObject* cdo = rebuilder::get_cdo(name);
         if (!cdo) return sol::nil;
         lua_uobject::LuaUObject wrapped;
@@ -189,35 +202,40 @@ namespace lua_ue4ss_types
         return sol::make_object(lua, wrapped); });
 
         // IsChildOf(classObj, parentClassObj) → bool
-        t.set_function("IsChildOf", [](const lua_uobject::LuaUObject &self, const lua_uobject::LuaUObject &parent) -> bool
+        t.set_function("IsChildOf", [](sol::object self_o, sol::object parent_o) -> bool
                        {
-        if (!self.ptr || !parent.ptr) return false;
-        ue::UClass* cls = reinterpret_cast<ue::UClass*>(self.ptr);
-        ue::UClass* target = reinterpret_cast<ue::UClass*>(parent.ptr);
-        while (cls) {
+        ue::UObject *selfp = uclass_arg(self_o), *parentp = uclass_arg(parent_o);
+        if (!selfp || !parentp) return false;
+        ue::UClass* cls = reinterpret_cast<ue::UClass*>(selfp);
+        ue::UClass* target = reinterpret_cast<ue::UClass*>(parentp);
+        int depth = 0;
+        while (cls && depth++ < 64) {
             if (cls == target) return true;
+            if (!reflection::is_readable_ptr(cls)) return false;
             cls = reinterpret_cast<ue::UClass*>(
                 ue::ustruct_get_super(reinterpret_cast<ue::UStruct*>(cls)));
         }
         return false; });
 
         // GetSuperStruct(classObj) → UObject (parent class)
-        t.set_function("GetSuperStruct", [](sol::this_state ts, const lua_uobject::LuaUObject &self) -> sol::object
+        t.set_function("GetSuperStruct", [](sol::this_state ts, sol::object self_o) -> sol::object
                        {
         sol::state_view lua(ts);
-        if (!self.ptr) return sol::nil;
-        ue::UStruct* super = ue::ustruct_get_super(reinterpret_cast<ue::UStruct*>(self.ptr));
-        if (!super) return sol::nil;
+        ue::UObject *selfp = uclass_arg(self_o);
+        if (!selfp) return sol::nil;
+        ue::UStruct* super = ue::ustruct_get_super(reinterpret_cast<ue::UStruct*>(selfp));
+        if (!super || !reflection::is_readable_ptr(super)) return sol::nil;
         lua_uobject::LuaUObject wrapped;
         wrapped.ptr = reinterpret_cast<ue::UObject*>(super);
         return sol::make_object(lua, wrapped); });
 
         // ForEachFunction(classObj, callback)
-        t.set_function("ForEachFunction", [](const lua_uobject::LuaUObject &self, sol::function callback)
+        t.set_function("ForEachFunction", [](sol::object self_o, sol::function callback)
                        {
-        if (!self.ptr) return;
+        ue::UObject *selfp = uclass_arg(self_o);
+        if (!selfp || !callback.valid()) return;
         auto funcs = reflection::walk_functions(
-            reinterpret_cast<ue::UStruct*>(self.ptr), true);
+            reinterpret_cast<ue::UStruct*>(selfp), true);
         for (const auto& f : funcs) {
             lua_uobject::LuaUObject func_wrapped;
             func_wrapped.ptr = reinterpret_cast<ue::UObject*>(f.raw);
@@ -228,12 +246,13 @@ namespace lua_ue4ss_types
         } });
 
         // ForEachProperty(classObj, callback)
-        t.set_function("ForEachProperty", [](sol::this_state ts, const lua_uobject::LuaUObject &self, sol::function callback)
+        t.set_function("ForEachProperty", [](sol::this_state ts, sol::object self_o, sol::function callback)
                        {
         sol::state_view lua(ts);
-        if (!self.ptr) return;
+        ue::UObject *selfp = uclass_arg(self_o);
+        if (!selfp || !callback.valid()) return;
         auto props = reflection::walk_properties(
-            reinterpret_cast<ue::UStruct*>(self.ptr), true);
+            reinterpret_cast<ue::UStruct*>(selfp), true);
         for (const auto& p : props) {
             sol::table prop_info = lua.create_table();
             prop_info["Name"] = p.name;

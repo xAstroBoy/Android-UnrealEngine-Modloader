@@ -815,6 +815,12 @@ namespace reflection
         const ue::UStruct *current = ustruct;
         while (current)
         {
+            if (!is_readable_ptr(current))
+            {
+                logger::log_warn("REFLECT", "  walk_properties: UStruct 0x%lX is not readable — skipping",
+                                 (unsigned long)current);
+                break;
+            }
             ue::FField *field = ue::ustruct_get_child_properties(current);
             // Safety: log and skip if ChildProperties points to unmapped memory
             if (field && !is_readable_ptr(field))
@@ -989,6 +995,15 @@ namespace reflection
         const ue::UStruct *current = ustruct;
         while (current)
         {
+            // The struct pointer itself comes from Lua/C# callers and may be stale or
+            // not a UStruct at all (seen: non-canonical 0xa632e6c969a3b652 -> SIGSEGV
+            // reading Children). Validate before the first field read.
+            if (!is_readable_ptr(current))
+            {
+                logger::log_warn("REFLECT", "  walk_functions: UStruct 0x%lX is not readable — skipping",
+                                 (unsigned long)current);
+                break;
+            }
             ue::UField *child = ue::ustruct_get_children(current);
             // Safety: log and skip if Children points to unmapped memory
             if (child && !is_readable_ptr(child))
@@ -1864,8 +1879,54 @@ namespace reflection
         return nullptr;
     }
 
+    // FindFirstOf is called from bridge commands and mod status/poll code on the
+    // game thread. A full GUObjectArray walk is ~25 ms on PFXVR (500k objects) —
+    // 2-3 dropped VR frames per call. Cache the last hit per class name together
+    // with its array index and revalidate it in O(1): the same pointer must still
+    // occupy that slot with the same class and no unsafe lifecycle flags. A GC'd
+    // object frees its slot (pointer changes / destroy flags), so a stale entry
+    // can never be returned; only a miss pays for the scan.
+    static constexpr int32_t FIRST_INSTANCE_UNSAFE =
+        ue::RF_ClassDefaultObject | ue::RF_ArchetypeObject | ue::RF_BeginDestroyed |
+        ue::RF_FinishDestroyed | ue::RF_NeedInitialization | ue::RF_NeedLoad | ue::RF_NeedPostLoad;
+
+    struct FirstInstanceHit
+    {
+        ue::UObject *obj;
+        ue::UClass *cls;
+        int32_t index;
+    };
+    static std::mutex s_first_instance_mutex;
+    static std::unordered_map<std::string, FirstInstanceHit> s_first_instance_cache;
+    // Misses (no live instance) always cost a full scan; remember them briefly so a
+    // burst of lookups (status commands, per-tick polls) pays once, while a newly
+    // spawned instance is still found within MISS_TTL.
+    static std::unordered_map<std::string, std::chrono::steady_clock::time_point> s_first_instance_miss;
+    static constexpr auto MISS_TTL = std::chrono::milliseconds(250);
+
     ue::UObject *find_first_instance(const std::string &class_name)
     {
+        {
+            std::lock_guard<std::mutex> lk(s_first_instance_mutex);
+            auto m = s_first_instance_miss.find(class_name);
+            if (m != s_first_instance_miss.end())
+            {
+                if (std::chrono::steady_clock::now() - m->second < MISS_TTL)
+                    return nullptr;
+                s_first_instance_miss.erase(m);
+            }
+            auto it = s_first_instance_cache.find(class_name);
+            if (it != s_first_instance_cache.end())
+            {
+                const FirstInstanceHit &h = it->second;
+                if (h.index < get_num_elements() && get_object_at_index(h.index) == h.obj &&
+                    ue::is_valid_ptr(h.obj) && ue::uobj_get_class(h.obj) == h.cls &&
+                    !(ue::uobj_get_flags(h.obj) & FIRST_INSTANCE_UNSAFE))
+                    return h.obj;
+                s_first_instance_cache.erase(it);
+            }
+        }
+
         ue::UClass *target_cls = find_class_ptr(class_name);
         int32_t count = get_num_elements();
         for (int32_t i = 0; i < count; i++)
@@ -1873,9 +1934,7 @@ namespace reflection
             ue::UObject *obj = get_object_at_index(i);
             if (!obj || !ue::is_valid_ptr(obj))
                 continue;
-            if (ue::uobj_get_flags(obj) & (ue::RF_ClassDefaultObject |
-                    ue::RF_ArchetypeObject | ue::RF_BeginDestroyed | ue::RF_FinishDestroyed |
-                    ue::RF_NeedInitialization | ue::RF_NeedLoad | ue::RF_NeedPostLoad))
+            if (ue::uobj_get_flags(obj) & FIRST_INSTANCE_UNSAFE)
                 continue;
             ue::UClass *cls = ue::uobj_get_class(obj);
             if (!cls || !ue::is_valid_ptr(cls))
@@ -1888,7 +1947,15 @@ namespace reflection
             }
             std::string obj_name = get_short_name(obj);
             if (!obj_name.empty() && !ue::is_default_object(obj_name.c_str()))
+            {
+                std::lock_guard<std::mutex> lk(s_first_instance_mutex);
+                s_first_instance_cache[class_name] = FirstInstanceHit{obj, cls, i};
                 return obj;
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lk(s_first_instance_mutex);
+            s_first_instance_miss[class_name] = std::chrono::steady_clock::now();
         }
         return nullptr;
     }
