@@ -466,9 +466,12 @@ end
 local function ball_pos(bs) return MemReadFloat(bs), MemReadFloat(bs+4), MemReadFloat(bs+8) end
 
 local function each_ball(s, fn)
-  local arr = MemReadU64(s + ARR_OFF)
+  -- Core derives the board layout from the running build; the local
+  -- constants are only the fallback for running without PFX_0_Core.
+  local core_off = _G.PFXCore and _G.PFXCore.OFF
+  local arr = MemReadU64(s + ((core_off and core_off.ARR) or ARR_OFF))
   if not heap(arr) then return end
-  local count = MemReadU64(s + OFF_BALLCOUNT) & 0xFFFFFFFF
+  local count = MemReadU64(s + ((core_off and core_off.COUNT) or OFF_BALLCOUNT)) & 0xFFFFFFFF
   if count > 16 then count = 16 end
   for i = 0, count - 1 do
     local h = MemReadU64(arr + i*8)

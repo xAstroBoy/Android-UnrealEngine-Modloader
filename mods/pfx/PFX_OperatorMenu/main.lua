@@ -53,8 +53,8 @@ local SIG = {
   s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 88 01 00 B4", 0x5AA1A20 },
   s11_dbgclear  = { "88 2E 8A 52 1F 68 28 B8 C0 03 5F D6", 0x5AA1A78 },
 }
-local RVA_ROMDBG = 0x8F66150     -- verified in current libUnreal.so via IDA
-local RVA_ROM_STATE = 0x91D7850 -- YUP method's readiness guard
+-- ROM-debug byte + its readiness global: shape-resolved by PFX_0_Core
+-- (names "romdbg" / "romstate"), never a hardcoded RVA.
 local WPC_COINBYTE = 25181       -- WPC machine coin-door switch byte (release-all)
 
 -- ── base / unharden / heap / resolve (PFXCore optional) ─────────────────────
@@ -83,6 +83,13 @@ local function resolve(name)
   local s = SIG[name]
   if not s then return 0 end
   if _resolved[name] then return _resolved[name] end
+  -- Locations in Core's shape registry (e.g. wpc_swset) survive game updates.
+  local core = _G.PFXCore
+  if core and core.addr and core.shapes and core.shapes[name] then
+    local a = core.addr(name)
+    if a ~= 0 then _resolved[name] = a end
+    return a
+  end
   -- A stale RVA may land in the middle of an unrelated function after an
   -- update. Only arm native captures when the signature resolves uniquely.
   local addr = 0
@@ -299,9 +306,10 @@ end
 -- ROM sees the ~24-frame hold Begin Test needs, and +/- auto-repeat while held.
 -- Raw OVRPlugin poll from the game thread (same technique as PFX_FingerMode's grip
 -- reader — CALLED not hooked). ONE gen-guarded loop; never stacks (no lag).
-local OVR = { base = 0, buf = 0, rbuf = 0, ok = false }
+local OVR = { base = 0, fn = 0, buf = 0, rbuf = 0, ok = false }
 local PTR_MASK = 0x00FFFFFFFFFFFFFF
-local OVR_GS6  = 0x176C40          -- ovrp_GetControllerState6 in libOVRPlugin.so
+-- ovrp_GetControllerState6 is an exported symbol: resolve it by name. A fixed
+-- offset (the old 0x176C40) belongs to one OVRPlugin build and faults on others.
 -- ovrControllerState6: Buttons@+4(u32), IndexTrigger[0/1]@+16/+20, HandTrigger[1]@+28,
 -- Thumbstick[1]@+40(x)/+44(y).
 local OVR_BTN      = 4
@@ -323,7 +331,11 @@ local function ovr_base()
 end
 local function ovr_setup()
   if OVR.ok then return true end
-  if ovr_base() == 0 then return false end
+  if OVR.fn == 0 and rawget(_G, "ResolveLibrarySymbol") then
+    local p; pcall(function() p = ResolveLibrarySymbol("libOVRPlugin.so", "ovrp_GetControllerState6") end)
+    if p then OVR.fn = (type(p) == "number") and p or PtrToInt(p) end
+  end
+  if OVR.fn == 0 then return false end
   if OVR.buf == 0 then
     local p; pcall(function() p = CallNativeBySymbol("malloc", "pp", 512) end)
     if p then OVR.buf = (type(p) == "number") and p or PtrToInt(p) end
@@ -335,7 +347,7 @@ local function ovr_setup()
 end
 local function ovr_poll()
   if not ovr_setup() then return nil end
-  pcall(function() CallNative(IntToPtr(OVR.base + OVR_GS6), "iup", 0x03, IntToPtr(OVR.buf)) end)
+  pcall(function() CallNative(IntToPtr(OVR.fn), "iup", 0x03, IntToPtr(OVR.buf)) end)
   local btn = MemReadU64(OVR.rbuf + OVR_BTN) & 0xFFFFFFFF   -- Buttons u32 (low 32 of the qword @+4)
   local sy  = MemReadFloat(OVR.rbuf + OVR_RSTICK_Y)         -- right thumbstick Y
   return btn, sy
@@ -513,14 +525,16 @@ local function toggle_debug()
 end
 local function toggle_romdbg()
   local ok, result, message = pcall(function()
-    local b = base()
-    local rom = MemReadU64(b + RVA_ROM_STATE)
+    local core = _G.PFXCore
+    local rom_global = core and core.addr and core.addr("romstate") or 0
+    local a = core and core.addr and core.addr("romdbg") or 0
+    if rom_global == 0 or a == 0 then return false, "ROM debug globals unavailable for this build" end
+    local rom = MemReadU64(rom_global)
     if not rom or rom == 0 then return false, "ROM subsystem unavailable" end
     local state = MemReadU64(rom + 88)
     if not state or state == 0 then return false, "ROM state unavailable" end
     local machine = MemReadU64(state + 64)
     if not machine or machine == 0 then return false, "ROM machine unavailable" end
-    local a = b + RVA_ROMDBG
     local old = MemReadU8(a)
     if old ~= 0 and old ~= 1 then return false, "unexpected ROM debug flag" end
     if not MemWriteU8(a, old ~ 1) then return false, "ROM debug write failed" end

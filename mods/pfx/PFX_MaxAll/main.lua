@@ -1083,9 +1083,10 @@ pcall(function()
     -- returns its unlocked byte. Blueprint callers may go through the
     -- ProcessEvent hook below, but native C++ callers reach this function
     -- directly. Preserve the original map read and override only its return.
-    local base = (_G.PFXCore and _G.PFXCore.base and _G.PFXCore.base()) or 0
-    local addr = base + 0x60A33F8
-    if base > 0x1000 and MemReadU32(addr) == 0xB9407008
+    -- Located by PFX_0_Core's "maxall_achi" shape signature (update-proof).
+    local core = _G.PFXCore
+    local addr = (core and core.addr) and core.addr("maxall_achi") or 0
+    if addr ~= 0 and MemReadU32(addr) == 0xB9407008
         and MemReadU32(addr + 4) == 0xB9409C09 then
         local hooked = RegisterNativeHookAt(IntToPtr(addr),
             "PFX_IsAchievementUnlocked_local", nil,

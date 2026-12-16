@@ -18,6 +18,7 @@
 #include "modloader/safe_call.h"
 #include "modloader/logger.h"
 #include "modloader/pattern_scanner.h"
+#include "modloader/shape_scanner.h"
 #include "modloader/memtrace.h"
 #include "modloader/paths.h"
 
@@ -781,6 +782,79 @@ namespace lua_bindings
             res["error"] = "not unique within maxlen"; res["module"] = mod; res["off"] = (int64_t)rva;
             return res;
         });
+
+        // ═══ SHAPE SIGNATURES (update-proof ARM64 matching) ═══════════════
+        // A spec table: { name=, words="D10683FF A9147BFD ...", anchors={..},
+        //   off=<byte offset of the target in the window>, ref=<ADRP word idx>,
+        //   rva=<window RVA in the reference build>, min=0.80, margin=0.08 }
+        // Generate + verify offline with tools/shapesig/shapesig.py.
+        auto to_spec = [](const sol::table &t, shape::Spec &s) -> bool {
+            s.name = t.get_or<std::string>("name", "?");
+            if (!shape::parse_words(t.get_or<std::string>("words", ""), s.words)) return false;
+            sol::optional<sol::table> an = t["anchors"];
+            if (an)
+                for (size_t i = 1; i <= an->size(); i++)
+                {
+                    sol::optional<int64_t> v = (*an)[i];
+                    s.anchors.push_back(v ? (int)*v : -1);
+                }
+            sol::optional<int64_t> off = t["off"], ref = t["ref"], rva = t["rva"];
+            sol::optional<double> mn = t["min"], mg = t["margin"];
+            s.off = (uint32_t)off.value_or(0);
+            s.ref = (int)ref.value_or(-1);
+            s.hint_rva = (uintptr_t)rva.value_or(0);
+            s.min_score = mn.value_or(0.80);
+            s.margin = mg.value_or(0.08);
+            return true;
+        };
+        auto to_row = [](sol::state_view &lua, const shape::Result &r) {
+            sol::table row = lua.create_table();
+            row["addr"] = (int64_t)r.addr; row["best"] = r.best; row["second"] = r.second;
+            row["window"] = (int64_t)r.best_window; row["candidates"] = r.candidates;
+            row["source"] = std::string(r.source);
+            return row;
+        };
+
+        // ShapeScan(spec) → {addr, best, second, window, candidates, source}
+        // ShapeScan({spec, spec, ...}) → { [name] = row, ... }  (ONE pass for all)
+        lua.set_function("ShapeScan", [to_spec, to_row](sol::this_state ts, sol::table arg) -> sol::object
+        {
+            sol::state_view lua(ts);
+            std::vector<shape::Spec> specs;
+            bool single = arg["words"].valid();
+            if (single)
+            {
+                shape::Spec s;
+                if (!to_spec(arg, s)) return sol::make_object(lua, sol::lua_nil);
+                specs.push_back(std::move(s));
+            }
+            else
+            {
+                for (size_t i = 1; i <= arg.size(); i++)
+                {
+                    sol::optional<sol::table> t = arg[i];
+                    shape::Spec s;
+                    if (t && to_spec(*t, s)) specs.push_back(std::move(s));
+                }
+            }
+            auto results = shape::resolve(specs);
+            if (single) return sol::make_object(lua, to_row(lua, results[0]));
+            sol::table out = lua.create_table();
+            for (size_t i = 0; i < specs.size(); i++) out[specs[i].name] = to_row(lua, results[i]);
+            return sol::make_object(lua, out);
+        });
+
+        // ShapeScore(spec, addr) → similarity 0..1 of the window at addr
+        lua.set_function("ShapeScore", [to_spec](sol::table t, int64_t addr) -> double
+        {
+            shape::Spec s;
+            if (!to_spec(t, s)) return 0.0;
+            return shape::score_at(s, (uintptr_t)addr);
+        });
+        lua.set_function("ShapeAdrpTarget", [](int64_t pc) -> int64_t
+        { return (int64_t)shape::decode_adrp_target((uintptr_t)pc); });
+        lua.set_function("ShapeBuildKey", []() -> std::string { return shape::build_key(); });
+        lua.set_function("ShapeCacheClear", []() { shape::clear_cache(); });
 
         // ModuleBase(name?) → base address (lowest mapping) of a module (default libUnreal.so)
         lua.set_function("ModuleBase", [](sol::optional<std::string> name) -> int64_t

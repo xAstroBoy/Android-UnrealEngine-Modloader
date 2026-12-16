@@ -318,19 +318,21 @@ local function call_cheat(func_name, ...)
     end
     local cm
     if func_name == "ToggleROMDebug" then
-        -- IDA, current libUnreal.so: the YUP exec method uses no instance state.
-        -- It flips byte_8F66150 only when qword_91D7850->(+88)->(+64) exists.
+        -- The YUP exec method uses no instance state. It flips the ROM-debug
+        -- byte only when romState->(+88)->(+64) exists. Both globals are
+        -- shape-resolved by PFX_0_Core from that method's own ADRP pairs.
         -- A second CheatManager would compete with the controller's PFX manager.
         local ok, result = pcall(function()
-            local b = YUP.GetLibBase()
-            b = type(b) == "number" and b or PtrToInt(b)
-            local rom = MemReadU64(b + 0x91D7850)
+            local core = rawget(_G, "PFXCore")
+            local rom_global = core and core.addr and core.addr("romstate") or 0
+            local flag = core and core.addr and core.addr("romdbg") or 0
+            if rom_global == 0 or flag == 0 then return "ROM debug globals unavailable for this build" end
+            local rom = MemReadU64(rom_global)
             if not rom or rom == 0 then return "ROM subsystem unavailable" end
             local state = MemReadU64(rom + 88)
             if not state or state == 0 then return "ROM state unavailable" end
             local machine = MemReadU64(state + 64)
             if not machine or machine == 0 then return "ROM machine unavailable" end
-            local flag = b + 0x8F66150
             local previous = MemReadU8(flag)
             if previous ~= 0 and previous ~= 1 then return "unexpected ROM debug flag" end
             local next_value = previous ~ 1

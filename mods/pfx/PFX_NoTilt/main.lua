@@ -27,16 +27,10 @@ Log(TAG .. ": loading v3 — real native tilt-manager suppression")
 _G._NOTILT_GEN = (_G._NOTILT_GEN or 0) + 1
 local MY_GEN = _G._NOTILT_GEN
 
--- ── Offsets (libUnreal.so RVAs; idb imagebase=0 so runtime = base + RVA) ─────
-local TARGETS = {
-  init  = {"FD 7B BA A9 FC 6F 01 A9 FA 67 02 A9 F8 5F 03 A9 F6 57 04 A9 F4 4F 05 A9 FD 03 00 91 FF 07 40 D1 F3 03 00 AA 48 D0 3B D5", 0x597CFC8},
-  rearm = {"FD 7B BE A9 F4 4F 01 A9 FD 03 00 91 08 34 40 F9 1F 24 01 39", 0x597DC08},
-  check = {"FD 7B BE A9 F4 4F 01 A9 FD 03 00 91 08 34 40 F9 09 24 41 39", 0x597DB48},
-  -- The first instructions can be replaced by Dobby after a hot reload.
-  -- Validate a unique 20-byte window at +0x20 inside the function instead.
-  swset = {"08 FD 62 93 08 01 0A 0B 0A 09 08 0B 08 C0 28 8B 6A 05 0A 4A", 0x5AA1FDC, 0x20},
-}
-local RVA_VTABLE  = 0x85FFE30   -- identified by init/check/rearm at slots 8/17/20
+-- ── Native locations: shape signatures owned by PFX_0_Core ──────────────────
+-- (init/check/rearm = tilt-manager vtable slots 8/17/20, the vtable itself via
+-- its constructor's ADRP, swset = the WPC switch setter). Unresolved => no hook.
+local TARGETS = { init = "notilt_init", rearm = "notilt_rearm", check = "notilt_check", swset = "wpc_swset" }
 local OFF_ENAQ    = 0x48        -- qword: +48 enabled, +49 latch, +4A counting...
 local MASK_CLR_4A = 0xFFFFFFFFFF00FFFF  -- clears only the +0x4A byte (counting)
 local OFF_COUNTER = 0x50        -- qword: the tilt/"danger" counter
@@ -65,48 +59,42 @@ local function unharden()
   else pcall(function() CallNativeBySymbol("prctl", "iuuuuu", 4, 1, 0, 0, 0) end) end
 end
 local function resolve_target(name)
-  local target = TARGETS[name]
-  if not target or not (_G.PFXCore and _G.PFXCore.resolve) then return 0 end
-  if target[3] then
-    local function signature_at(addr)
-      local ok, matched = pcall(function()
-        local offset = 0
-        for byte in target[1]:gmatch("%S+") do
-          if MemReadU8(addr + offset) ~= tonumber(byte, 16) then return false end
-          offset = offset + 1
-        end
-        return offset > 0
-      end)
-      return ok and matched
-    end
-    local known = base() + target[2]
-    if signature_at(known + target[3]) then return known end
-    if rawget(_G, "AOBScan") then
-      local ok, matches = pcall(AOBScan, target[1], "libUnreal.so", 2)
-      if ok and matches and #matches == 1 then
-        local candidate = matches[1].abs - target[3]
-        if signature_at(candidate + target[3]) then return candidate end
-      end
-    end
-    return 0
-  end
-  return _G.PFXCore.resolve("notilt_" .. name, target[1], target[2])
+  local core = _G.PFXCore
+  if not (TARGETS[name] and core and core.addr) then return 0 end
+  return core.addr(TARGETS[name])
+end
+local function vtable()
+  local core = _G.PFXCore
+  return (core and core.addr) and core.addr("notilt_vt") or 0
 end
 
+-- Slot indices are NOT fixed across builds (v1.13 inserted two virtuals:
+-- check 17->19, rearm 20->22). Verify layout-independently: init, check and
+-- rearm must all be present in the vtable, in that order. Result is cached.
+local _vt_ok = nil
 local function current_vtable_valid()
-  local vt = base() + RVA_VTABLE
+  if _vt_ok ~= nil then return _vt_ok end
+  local vt = vtable()
+  if vt == 0 then return false end
+  local want = { resolve_target("init"), resolve_target("check"), resolve_target("rearm") }
+  if want[1] == 0 or want[2] == 0 or want[3] == 0 then return false end
   local ok, valid = pcall(function()
-    return MemReadU64(vt + 8 * 8) == resolve_target("init")
-       and MemReadU64(vt + 17 * 8) == resolve_target("check")
-       and MemReadU64(vt + 20 * 8) == resolve_target("rearm")
+    local k = 1
+    for i = 0, 63 do
+      local v = MemReadU64(vt + i * 8)
+      if v == 0 then break end
+      if v == want[k] then k = k + 1; if k > 3 then return true end end
+    end
+    return false
   end)
-  return ok and valid
+  _vt_ok = ok and valid or false
+  return _vt_ok
 end
 
 local function valid_mgr(m)
   if not m or m == 0 then return false end
   local vp = 0; local ok = pcall(function() vp = MemReadU64(m) end)
-  return ok and vp == base() + RVA_VTABLE and current_vtable_valid()
+  return ok and vp ~= 0 and vp == vtable() and current_vtable_valid()
 end
 
 -- ── Capture the live tilt manager (x0 of init / re-arm) ─────────────────────
