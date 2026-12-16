@@ -966,7 +966,172 @@ local function refresh_component_transform(comp)
     return pcall(function() comp:Call("SetAbsolute", al, ar, as) end)
 end
 
+-- ============================================================================
+-- NATIVE FLIPPER COLLIDER STRETCH (PFX VR 1.13, verified live)
+-- The UE flipper actors are visual only. Collision is the YUP sim's own body:
+--   S+0x280  {flippers**, u32 num, u32 max}      one entry per table flipper
+--   flipper+0x78 -> body (stride 0x1C0 array): +0x10 rotation, +0x34 pivot,
+--     +0x40 bound radius, +0x48 collider, +0x50 triangles, +0x58 1/cell,
+--     +0x5C grid dims, +0x68 grid min (copies of the collider's)
+--   collider: +0x08 radius, +0x10 tris, +0x18 ntri, +0x20 cell, +0x24 1/cell,
+--     +0x28 dims, +0x34 min xyz, +0x40 max xyz, +0x50 cell lists
+--   triangle record, 29 floats, local frame (X = length from the pivot):
+--     V0, e1, e2 | A,B in-plane dual of e1,e2 | e1/|e1|^2 | e2/|e2|^2 |
+--     (e1-e2)/|e1-e2|^2 | 0 | normal | normal.V0
+-- Length stretch k: rebuild every record from (V0, e1, e2, normal) with X*k
+-- (formulas checked against all 40 shipped records), and scale the grid
+-- uniformly by k so each stretched triangle stays inside its cell lists.
+-- Originals are kept per body and written back exactly at k = 1.
+local FLIP_ARR_OFF, FLIP_BODY_OFF, TRI_FLOATS = 0x280, 0x78, 29
+local flip_orig = {} -- [body] = snapshot
+
+local function heap_ptr(p) return p and p > 0x1000000000 and p < 0x8000000000 and p % 8 == 0 end
+
+local function body_parts(b)
+    if not heap_ptr(b) then return nil end
+    local g, tri = MemReadU64(b + 0x48), MemReadU64(b + 0x50)
+    if not heap_ptr(g) or not heap_ptr(tri) or MemReadU64(g + 0x10) ~= tri then return nil end
+    local n = MemReadU32(g + 0x18)
+    if n < 1 or n > 4096 then return nil end
+    local cell, inv = MemReadFloat(g + 0x20), MemReadFloat(g + 0x24)
+    if not (cell > 0 and math.abs(cell * inv - 1) < 0.01) then return nil end
+    return g, tri, n
+end
+
+local function find_flipper_bodies()
+    local core = rawget(_G, "PFXCore")
+    local S = core and core.get_S() or 0
+    if S == 0 then return {} end
+    local function at(off)
+        local arr, n, cap = MemReadU64(S + off), MemReadU32(S + off + 8), MemReadU32(S + off + 12)
+        if not heap_ptr(arr) or n < 1 or n > 8 or cap < n or cap > 64 then return nil end
+        local out = {}
+        for i = 0, n - 1 do
+            local f = MemReadU64(arr + i * 8)
+            if not heap_ptr(f) then return nil end
+            local b = MemReadU64(f + FLIP_BODY_OFF)
+            if not body_parts(b) then return nil end
+            out[#out + 1] = b
+        end
+        return out
+    end
+    local ok, r = pcall(at, FLIP_ARR_OFF)
+    if ok and r then return r end
+    -- Layout moved (another build): find the array by its contents.
+    for off = 0, 0x1000, 8 do
+        ok, r = pcall(at, off)
+        if ok and r then
+            Log(string.format("%s: flipper array found at S+0x%X (was 0x%X)", TAG, off, FLIP_ARR_OFF))
+            FLIP_ARR_OFF = off
+            return r
+        end
+    end
+    return {}
+end
+
+local function snapshot_body(b)
+    local g, tri, n = body_parts(b)
+    if not g then return nil end
+    local s = { g = g, tri = tri, n = n, recs = {} }
+    for i = 0, n * TRI_FLOATS - 1 do s.recs[i] = MemReadFloat(tri + i * 4) end
+    s.g_r = MemReadFloat(g + 0x08)
+    s.g_cell, s.g_inv = MemReadFloat(g + 0x20), MemReadFloat(g + 0x24)
+    s.g_box = {}
+    for i = 0, 5 do s.g_box[i] = MemReadFloat(g + 0x34 + i * 4) end
+    s.b_r, s.b_inv = MemReadFloat(b + 0x40), MemReadFloat(b + 0x58)
+    s.b_min = {}
+    for i = 0, 2 do s.b_min[i] = MemReadFloat(b + 0x68 + i * 4) end
+    return s
+end
+
+local function write_record(base, o, k)
+    local V0 = { o[0] * k, o[1], o[2] }
+    local e1 = { o[3] * k, o[4], o[5] }
+    local e2 = { o[6] * k, o[7], o[8] }
+    local nx, ny, nz = o[25] / k, o[26], o[27]
+    local nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+    nx, ny, nz = nx / nl, ny / nl, nz / nl
+    local function dot(a, b) return a[1] * b[1] + a[2] * b[2] + a[3] * b[3] end
+    local a, bb, c = dot(e1, e1), dot(e1, e2), dot(e2, e2)
+    local det = a * c - bb * bb
+    if det == 0 then return end
+    local w = { e1[1] - e2[1], e1[2] - e2[2], e1[3] - e2[3] }
+    local ww = dot(w, w)
+    local v = {}
+    for i = 1, 3 do
+        v[#v + 1] = V0[i]
+    end
+    for i = 1, 3 do v[#v + 1] = e1[i] end
+    for i = 1, 3 do v[#v + 1] = e2[i] end
+    for i = 1, 3 do v[#v + 1] = (c * e1[i] - bb * e2[i]) / det end
+    for i = 1, 3 do v[#v + 1] = (a * e2[i] - bb * e1[i]) / det end
+    for i = 1, 3 do v[#v + 1] = e1[i] / a end
+    for i = 1, 3 do v[#v + 1] = e2[i] / c end
+    for i = 1, 3 do v[#v + 1] = w[i] / ww end
+    for i = 0, 23 do MemWriteFloat(base + i * 4, v[i + 1]) end
+    MemWriteFloat(base + 25 * 4, nx)
+    MemWriteFloat(base + 26 * 4, ny)
+    MemWriteFloat(base + 27 * 4, nz)
+    MemWriteFloat(base + 28 * 4, nx * V0[1] + ny * V0[2] + nz * V0[3])
+end
+
+local function stretch_body(b, k)
+    local s = flip_orig[b]
+    local g, tri = body_parts(b)
+    if s and (s.g ~= g or s.tri ~= tri) then s = nil; flip_orig[b] = nil end -- reused memory
+    if not s then
+        if k == 1.0 then return true end
+        s = snapshot_body(b)
+        if not s then return false end
+        flip_orig[b] = s
+    end
+    s.k = k
+    local g = s.g
+    for r = 0, s.n - 1 do
+        local base = s.tri + r * TRI_FLOATS * 4
+        if k == 1.0 then
+            for i = 0, TRI_FLOATS - 1 do MemWriteFloat(base + i * 4, s.recs[r * TRI_FLOATS + i]) end
+        else
+            local o = {}
+            for i = 0, TRI_FLOATS - 1 do o[i] = s.recs[r * TRI_FLOATS + i] end
+            write_record(base, o, k)
+        end
+    end
+    MemWriteFloat(g + 0x08, s.g_r * k)
+    MemWriteFloat(g + 0x20, s.g_cell * k)
+    MemWriteFloat(g + 0x24, s.g_inv / k)
+    for i = 0, 5 do MemWriteFloat(g + 0x34 + i * 4, s.g_box[i] * k) end
+    MemWriteFloat(b + 0x40, s.b_r * k)
+    MemWriteFloat(b + 0x58, s.b_inv / k)
+    for i = 0, 2 do MemWriteFloat(b + 0x68 + i * 4, s.b_min[i] * k) end
+    if k == 1.0 then flip_orig[b] = nil end
+    return true
+end
+
+-- Stretch every flipper of the current table to length factor k (1 = stock).
+local function stretch_flipper_colliders(k)
+    local bodies = find_flipper_bodies()
+    local live, n = {}, 0
+    for _, b in ipairs(bodies) do
+        live[b] = true
+        local cur = flip_orig[b]
+        local holds = cur and cur.k == k and math.abs(MemReadFloat(b + 0x40) - cur.b_r * k) < 1e-5
+        if not holds then
+            local ok, done = pcall(stretch_body, b, k)
+            if ok and done then n = n + 1 end
+        else
+            n = n + 1
+        end
+    end
+    for b in pairs(flip_orig) do
+        if not live[b] then flip_orig[b] = nil end -- table changed: bodies gone
+    end
+    return n, #bodies
+end
+
 local function apply_large_flippers()
+    local sx_phys = cheats.large_flippers and FLIPPER_SCALE_X or 1.0
+    local phys_n, phys_total = stretch_flipper_colliders(sx_phys)
     local flippers = collect_flipper_actors()
 
     if not flippers or #flippers == 0 then
@@ -998,7 +1163,8 @@ local function apply_large_flippers()
     end
 
     stats.flipper_applies = stats.flipper_applies + ok_count
-    return ok_count > 0, string.format("flippers scaled=%d %s=%.2f", ok_count, FLIPPER_LENGTH_AXIS, sx)
+    return ok_count > 0 or phys_n > 0, string.format("flippers scaled=%d colliders=%d/%d %s=%.2f",
+        ok_count, phys_n, phys_total, FLIPPER_LENGTH_AXIS, sx)
 end
 
 local function schedule_large_flipper_reapply_burst()
@@ -1026,6 +1192,8 @@ local function start_flipper_hold()
             flipper_hold_active = false
             return true
         end
+        -- Restarts rebuild the sim bodies at stock length; a few reads when unchanged.
+        pcall(stretch_flipper_colliders, FLIPPER_SCALE_X)
         local actors = flipper_actor_cache.actors
         if not actors then return false end
         for _, f in ipairs(actors) do
