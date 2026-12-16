@@ -1092,7 +1092,10 @@ namespace auto_offsets
 
                 uint32_t cur_block = *reinterpret_cast<uint32_t *>(a + 0x08);
                 uint32_t byte_cursor = *reinterpret_cast<uint32_t *>(a + 0x0C);
-                if (cur_block < 1 || cur_block > 8192 || byte_cursor > 0x20000)
+                // A name block holds 65536 entry slots of FNAME_STRIDE bytes:
+                // 0x20000 with the classic 2-byte stride, 0x40000 with the
+                // 4-byte stride of prefixed/case-preserving entries (PFX VR 1.13).
+                if (cur_block < 1 || cur_block > 8192 || byte_cursor > 0x40000)
                     continue;
                 // need Blocks[0..cur_block] + 32 tail slots inside our data window
                 if (a + 0x10 + 8ULL * (cur_block + 33) > de)

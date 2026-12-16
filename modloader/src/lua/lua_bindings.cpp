@@ -63,6 +63,24 @@ static std::vector<std::array<float, 3>> g_snap_val;
 namespace lua_bindings
 {
 
+    // ═══ Non-faulting typed read for the Lua Read* API ══════════════════════
+    // msync() only proves a page is MAPPED: it succeeds on PROT_NONE guard and
+    // reserved pages, so `is_mapped_ptr(p) && *p` still faulted (SEGV_ACCERR)
+    // on such addresses and killed the game thread. Reading through
+    // /proc/self/mem never faults. The ARM64 TBI tag byte is stripped because
+    // the CPU ignores it on a dereference but the mem file offset does not.
+    template <typename T>
+    static T read_mem(const void *addr)
+    {
+        T value{};
+        uintptr_t a = reinterpret_cast<uintptr_t>(addr) & 0x00FFFFFFFFFFFFFFULL;
+        if (a < 0x10000)
+            return value;
+        if (!safe_call::safe_memcpy(&value, reinterpret_cast<const void *>(a), sizeof(T)))
+            return T{};
+        return value;
+    }
+
     // ═══ Native hook signature parsing ══════════════════════════════════════
     // Describes ARM64 AAPCS64 argument/return register mapping for native hooks.
     // Each 'p'/'i' = next X register (integer/pointer), 'f'/'d' = next D register (float).
@@ -2914,21 +2932,16 @@ namespace lua_bindings
         // ALL read/write functions check for null before dereferencing.
         // Passing nil or lightuserdata(NULL) returns 0 instead of SIGSEGV.
 
-        // ALL Read functions use msync page probe — catches junk/dangling/freed pointers
+        // ALL Read functions go through read_mem() — junk/dangling/freed and
+        // PROT_NONE addresses read as 0 instead of faulting.
         lua.set_function("ReadU8", [](void *addr) -> int
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0;
-        return *reinterpret_cast<uint8_t*>(addr); });
+                         { return read_mem<uint8_t>(addr); });
 
         lua.set_function("ReadU16", [](void *addr) -> int
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0;
-        return *reinterpret_cast<uint16_t*>(addr); });
+                         { return read_mem<uint16_t>(addr); });
 
         lua.set_function("ReadU32", [](void *addr) -> uint32_t
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0;
-        return *reinterpret_cast<uint32_t*>(addr); });
+                         { return read_mem<uint32_t>(addr); });
 
         // Write a bool return value in a ProcessEvent pre-hook using the
         // runtime-discovered UFunction layout. Mods must not guess offsets in
@@ -2946,25 +2959,16 @@ namespace lua_bindings
         return true; });
 
         lua.set_function("ReadU64", [](void *addr) -> double
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0.0;
-        return static_cast<double>(*reinterpret_cast<uint64_t*>(addr)); });
+                         { return static_cast<double>(read_mem<uint64_t>(addr)); });
 
         lua.set_function("ReadF32", [](void *addr) -> float
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0.0f;
-        return *reinterpret_cast<float*>(addr); });
+                         { return read_mem<float>(addr); });
 
         lua.set_function("ReadF64", [](void *addr) -> double
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0.0;
-        return *reinterpret_cast<double*>(addr); });
+                         { return read_mem<double>(addr); });
 
         lua.set_function("ReadPtr", [](void *addr) -> sol::lightuserdata_value
-                         {
-        if (!ue::is_mapped_ptr(addr)) return sol::lightuserdata_value(nullptr);
-        void* val = *reinterpret_cast<void**>(addr);
-        return sol::lightuserdata_value(val); });
+                         { return sol::lightuserdata_value(read_mem<void *>(addr)); });
 
         // ALL Write functions use msync page probe — prevents writes to junk/freed memory
         // Writes landing in EXECUTABLE mappings are recorded (original bytes) in
@@ -3720,9 +3724,7 @@ namespace lua_bindings
         // instead of ReadF32/WriteF32/ReadPtr
         // Aliases also use msync page probe
         lua.set_function("ReadFloat", [](void *addr) -> float
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0.0f;
-        return *reinterpret_cast<float*>(addr); });
+                         { return read_mem<float>(addr); });
 
         lua.set_function("WriteFloat", [](void *addr, float val)
                          {
@@ -3730,15 +3732,10 @@ namespace lua_bindings
         *reinterpret_cast<float*>(addr) = val; });
 
         lua.set_function("ReadPointer", [](void *addr) -> sol::lightuserdata_value
-                         {
-        if (!ue::is_mapped_ptr(addr)) return sol::lightuserdata_value(nullptr);
-        void* val = *reinterpret_cast<void**>(addr);
-        return sol::lightuserdata_value(val); });
+                         { return sol::lightuserdata_value(read_mem<void *>(addr)); });
 
         lua.set_function("ReadS32", [](void *addr) -> int32_t
-                         {
-        if (!ue::is_mapped_ptr(addr)) return 0;
-        return *reinterpret_cast<int32_t*>(addr); });
+                         { return read_mem<int32_t>(addr); });
 
         lua.set_function("WriteS32", [](void *addr, int32_t val)
                          {

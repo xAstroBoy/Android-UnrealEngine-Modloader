@@ -36,18 +36,22 @@ local MY_GEN = _G._OPM_GEN
 -- ── Current-build signatures, uniquely matched in the extracted ELF ─────────
 -- The function identities were ported from the old ROM-machine class clusters
 -- and validated by their switch/coin-door/debug data accesses.
+-- Re-anchored for PFX VR 1.13.0 (versionCode 7640). BL/B immediates are
+-- wildcarded (??) because every relink moves them; each pattern was checked
+-- to match exactly once in the 1.13.0 libUnreal.so. The 1.13 S11 machine
+-- keeps its ROM object at +0xF8 (was +0xF0), hence the 7C/7E bytes.
 local SIG = {
   -- +0x20 stays intact when NoTilt/Dobby has already hooked the prologue.
-  wpc_swset     = { "08 FD 62 93 08 01 0A 0B 0A 09 08 0B 08 C0 28 8B 6A 05 0A 4A", 0x5AA1FDC, -0x20 },
-  wpc_coindoor  = { "29 00 40 B9 28 00 80 52 AA 4B 8C 52 2B 10 40 39 29 05 00 51", 0x5AA2038 },
-  wpc_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 48 A6 01 F0", 0x5AA20AC },
-  wpc_playsound = { "21 00 40 79 00 C0 03 91 9C B7 FF 17", 0x5AA20A0 },
+  wpc_swset     = { "08 FD 62 93 08 01 0A 0B 0A 09 08 0B 08 C0 28 8B 6A 05 0A 4A", 0x5AADAD0, -0x20 },
+  wpc_coindoor  = { "29 00 40 B9 28 00 80 52 AA 4B 8C 52 2B 10 40 39 29 05 00 51", 0x5AADB2C },
+  wpc_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 C8 A8 01 90", 0x5AADBA0 },
+  wpc_playsound = { "21 00 40 79 00 C0 03 91 ?? ?? ?? 17", 0x5AADB94 },
   -- The prologue is likewise replaced after the first native capture.
-  s11_swset     = { "00 78 40 F9 21 00 40 B9 26 90 FE 97 60 7A 40 F9 81 02 40 B9", 0x5A97AA0, -0x14 },
-  s11_coindoor  = { "28 00 40 B9 00 78 40 F9 22 10 40 39 E1 03 08 2A 2A 90 FE 17", 0x5A97B44 },
-  s11_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 A8 A6 01 D0", 0x5A97B6C },
-  s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 88 01 00 B4", 0x5A97D30 },
-  s11_dbgclear  = { "88 09 89 52 1F 68 28 B8 C0 03 5F D6", 0x5A97D88 },
+  s11_swset     = { "00 7C 40 F9 21 00 40 B9 ?? ?? ?? 97 60 7E 40 F9 81 02 40 B9", 0x5AA17C4, -0x14 },
+  s11_coindoor  = { "28 00 40 B9 00 7C 40 F9 22 10 40 39 E1 03 08 2A ?? ?? ?? 17 28 00 40 B9", 0x5AA1868 },
+  s11_dbgtoggle = { "FF 03 01 D1 FD 7B 02 A9 F4 4F 03 A9 FD 83 00 91 54 D0 3B D5 F3 03 00 AA E0 23 00 91 88 16 40 F9 A8 83 1F F8 28 A9 01 90", 0x5AA1890 },
+  s11_dbgtext   = { "FD 7B BE A9 F3 0B 00 F9 FD 03 00 91 28 00 40 F9 F3 03 00 AA 88 01 00 B4", 0x5AA1A20 },
+  s11_dbgclear  = { "88 2E 8A 52 1F 68 28 B8 C0 03 5F D6", 0x5AA1A78 },
 }
 local RVA_ROMDBG = 0x8F66150     -- verified in current libUnreal.so via IDA
 local RVA_ROM_STATE = 0x91D7850 -- YUP method's readiness guard
@@ -69,9 +73,16 @@ end
 -- real validator, so a looser sanity floor only ever costs a cheap rejected read.
 local HEAP_LO, HEAP_HI = 0x6000000000, 0x8000000000
 local function heap(p) return p and p > HEAP_LO and p < HEAP_HI end
+-- A full libUnreal AOBScan blocks the game thread for ~200 ms. Cache every
+-- verified hit, and give up on a signature after a few misses: once the
+-- library is mapped, a miss means the build changed, and rescanning on every
+-- 1.5 s poll only stalls the headset.
+local RESOLVE_MAX_SCANS = 3
+local _resolved, _scan_misses = {}, {}
 local function resolve(name)
   local s = SIG[name]
   if not s then return 0 end
+  if _resolved[name] then return _resolved[name] end
   -- A stale RVA may land in the middle of an unrelated function after an
   -- update. Only arm native captures when the signature resolves uniquely.
   local addr = 0
@@ -80,13 +91,18 @@ local function resolve(name)
   if _G.PFXCore and _G.PFXCore.signature_at
      and _G.PFXCore.signature_at(anchor, s[1]) then
     addr = known
-  else
+  elseif (_scan_misses[name] or 0) < RESOLVE_MAX_SCANS then
     pcall(function()
       local m = AOBScan(s[1], "libUnreal.so", 2)
       if m and #m == 1 then addr = m[1].abs + (s[3] or 0) end
     end)
+    if addr == 0 then
+      _scan_misses[name] = (_scan_misses[name] or 0) + 1
+      Log(TAG .. ": " .. name .. " signature unresolved (" .. _scan_misses[name] .. "/" ..
+          RESOLVE_MAX_SCANS .. "); native call deferred")
+    end
   end
-  if addr == 0 then Log(TAG .. ": " .. name .. " signature unresolved; native call deferred") end
+  if addr ~= 0 then _resolved[name] = addr end
   return addr
 end
 
