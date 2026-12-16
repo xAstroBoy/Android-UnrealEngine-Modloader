@@ -12,6 +12,8 @@
 #include <cstring>
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <unordered_map>
 #include <sys/uio.h>   // process_vm_readv — fault-tolerant probe, see safe_probe_readable
 #include <unistd.h>    // getpid
 
@@ -20,6 +22,16 @@ namespace rebuilder
 
     static std::unordered_map<std::string, RebuiltClass> s_classes;
     static std::mutex s_global_mutex;
+
+    // Requested name -> cached class name, for lookups the live scan resolves
+    // to a class with another short name ("ball" -> "ball_C"). Without it every
+    // call missed s_classes and redid a full GUObjectArray scan plus a
+    // /proc/self/maps re-read (~0.8 s): a 400 ms Lua loop froze the game.
+    static std::unordered_map<std::string, std::string> s_alias;
+    // Names that resolved to no class, with the time of the miss. Retried after
+    // MISS_RETRY_MS so classes loaded later (a new table) are still found.
+    static std::unordered_map<std::string, std::chrono::steady_clock::time_point> s_miss;
+    static constexpr int MISS_RETRY_MS = 5000;
 
     // Fast path: skip tick() entirely when nothing is registered
     static std::atomic<bool> s_has_any_tracking{false};
@@ -342,14 +354,42 @@ namespace rebuilder
             auto it = s_classes.find(class_name);
             if (it != s_classes.end())
                 return &it->second;
+            auto al = s_alias.find(class_name);
+            if (al != s_alias.end())
+            {
+                auto it2 = s_classes.find(al->second);
+                if (it2 != s_classes.end())
+                    return &it2->second;
+            }
+            auto ms = s_miss.find(class_name);
+            if (ms != s_miss.end())
+            {
+                auto age = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now() - ms->second).count();
+                if (age < MISS_RETRY_MS)
+                    return nullptr;
+                s_miss.erase(ms);
+            }
         } // Lock released here
+
+        auto remember = [&](RebuiltClass *rc) -> RebuiltClass * {
+            std::lock_guard<std::mutex> lock(s_global_mutex);
+            if (rc)
+            {
+                if (rc->name != class_name)
+                    s_alias[class_name] = rc->name;
+            }
+            else
+                s_miss[class_name] = std::chrono::steady_clock::now();
+            return rc;
+        };
 
         // Find the class in reflection data (boot-time cache)
         reflection::ClassInfo *ci = reflection::find_class(class_name);
         if (ci)
         {
             // rebuild(UClass*) takes its own lock — safe now that we released ours
-            return rebuild(ci->raw);
+            return remember(rebuild(ci->raw));
         }
 
         // Class not in boot-time reflection cache — try live GUObjectArray scan.
@@ -360,10 +400,10 @@ namespace rebuilder
         {
             logger::log_info("REBUILD", "Class '%s' not in boot cache — rebuilding from live UClass*",
                              class_name.c_str());
-            return rebuild(live_cls);
+            return remember(rebuild(live_cls));
         }
 
-        return nullptr;
+        return remember(nullptr);
     }
 
     RebuiltClass *rebuild(ue::UClass *cls)
@@ -374,6 +414,13 @@ namespace rebuilder
         std::string name = reflection::get_short_name(reinterpret_cast<const ue::UObject *>(cls));
         if (name.empty())
             return nullptr;
+
+        {
+            std::lock_guard<std::mutex> lock(s_global_mutex);
+            auto it = s_classes.find(name);
+            if (it != s_classes.end())
+                return &it->second;
+        }
 
         // Refresh the /proc/self/maps snapshot BEFORE walking properties/functions.
         // The game allocates new memory regions after boot, and the snapshot taken

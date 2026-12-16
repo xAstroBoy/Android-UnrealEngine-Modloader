@@ -316,12 +316,9 @@ local function refresh_collision_components(actor, component_class_name)
 end
 
 local function find_active_ball()
-    local candidates = {
-        "ball_C",
-        "Ball_C",
-        "ball",
-        "Ball",
-    }
+    -- ball_C only: a lookup of a class that does not exist ("ball") walks the
+    -- whole object array each call.
+    local candidates = { "ball_C" }
 
     for _, class_name in ipairs(candidates) do
         local balls = nil
@@ -430,15 +427,22 @@ local function collect_table_level_actors()
     return nil
 end
 
+-- Every table's ball is a ball_C blueprint. Never ask for "ball"/"Ball": no
+-- such class exists, and each miss walked the whole object array (~0.8 s), so
+-- the 400 ms Big Ball loop froze the game thread.
+local live_balls_cache = { list = nil, t = -1 }
 local function collect_live_balls()
+    local now = os.clock()
+    if live_balls_cache.list and (now - live_balls_cache.t) < 1.0 then
+        local alive = {}
+        for _, b in ipairs(live_balls_cache.list) do
+            if is_live(b) then alive[#alive + 1] = b end
+        end
+        if #alive > 0 then return alive end
+    end
     local out = {}
     local seen = {}
-    local candidates = {
-        "ball_C",
-        "Ball_C",
-        "ball",
-        "Ball",
-    }
+    local candidates = { "ball_C" }
 
     for _, class_name in ipairs(candidates) do
         local balls = nil
@@ -457,6 +461,8 @@ local function collect_live_balls()
         end
     end
 
+    live_balls_cache.list = out
+    live_balls_cache.t = now
     return out
 end
 
@@ -946,6 +952,20 @@ local function apply_big_ball()
     return false, "no active ball / S not captured (roll a ball first)"
 end
 
+-- Writing RelativeScale3D only changes the property: the component's world
+-- transform (what renders) is rebuilt only when something calls
+-- UpdateComponentToWorld. A flipper at rest never moves, so the stretch never
+-- showed until the user flipped. SetAbsolute(...) takes only bools (FVector
+-- params are no-ops through Call) and ends in UpdateComponentToWorld; pass the
+-- component's current flags so nothing else changes.
+local function refresh_component_transform(comp)
+    local al, ar, as = false, false, false
+    pcall(function() al = comp:Get("bAbsoluteLocation") == true end)
+    pcall(function() ar = comp:Get("bAbsoluteRotation") == true end)
+    pcall(function() as = comp:Get("bAbsoluteScale") == true end)
+    return pcall(function() comp:Call("SetAbsolute", al, ar, as) end)
+end
+
 local function apply_large_flippers()
     local flippers = collect_flipper_actors()
 
@@ -968,6 +988,7 @@ local function apply_large_flippers()
                 local root = f:Call("K2_GetRootComponent")
                 if not root then return end
                 root:Set("RelativeScale3D", scale)
+                refresh_component_transform(root)
                 local actual = root:Get("RelativeScale3D")
                 if actual and math.abs(actual[FLIPPER_LENGTH_AXIS] - sx) < 0.02 then
                     ok_count = ok_count + 1
@@ -1015,6 +1036,7 @@ local function start_flipper_hold()
                         local scale = root:Get("RelativeScale3D")
                         if scale and math.abs(scale[FLIPPER_LENGTH_AXIS] - FLIPPER_SCALE_X) > 0.01 then
                             root:Set("RelativeScale3D", flipper_scale_vec(FLIPPER_SCALE_X))
+                            refresh_component_transform(root)
                         end
                     end
                 end)
@@ -1148,9 +1170,10 @@ local function on_game_state_changed(ctx, state_raw)
             if pt and is_live(pt) then
                 local ok = pcall(function() pt:Call("SkipPrepareGameEnd") end)
                 if ok then
-                    stats.ball_saves = stats.ball_saves + 1
-                    Log(TAG .. ": [BallSave] Blocked drain at state=" .. newState
-                        .. " (saves=" .. stats.ball_saves .. ")")
+                    -- Not a ball save: it only skips the game-end prompt. Real
+                    -- saves are counted by the physics ball save.
+                    stats.game_end_blocked = stats.game_end_blocked + 1
+                    Log(TAG .. ": SkipPrepareGameEnd at state=" .. newState)
                 end
             end
         end
@@ -1210,6 +1233,115 @@ pcall(function()
     end)
     Log(TAG .. ": BP_OnActivated hook registered (scale reapply)")
 end)
+
+-- ============================================================================
+-- PHYSICS BALL SAVE
+-- SkipPrepareGameEnd only skips the game-over screen; it never returns a drained
+-- ball (saves stayed 0 on PFX VR 1.13). This catches the ball itself: once an
+-- in-play ball falls past the bottom flippers, between their pivots, it is put
+-- back at the centre of the playfield before it reaches the outhole.
+-- The zone comes from the table's own flipper actors, mapped into ball-struct
+-- space through FingerMode's calibrated cabinet transform, so it works on any
+-- table. Verified layout on Goat Simulator: pivots z=0.445, x -0.096..0.075;
+-- drained balls cross z 0.55-0.62 at x ~ -0.01; trough balls sit at y -0.116.
+-- ============================================================================
+local DRAIN_MARGIN   = 0.09   -- m below the bottom flipper pivots = past the tips
+local drain_zone     = { S = 0, next_try = 0, z = nil, xl = nil, xr = nil }
+local save_cooldown  = {}     -- [ball_struct] = os.clock() of its last save
+
+local function compute_drain_zone()
+    local fm = rawget(_G, "PFX_FingerMode")
+    if not fm or not fm.world_to_struct or not fm.is_calibrated then return nil end
+    if not fm.is_calibrated() then return nil end
+    local prefix = get_active_table_level_prefix()
+    if not prefix then return nil end
+    local pts = {}
+    for _, a in ipairs(FindAllOf("StaticMeshActor", true) or {}) do
+        local n, fn = "", ""
+        pcall(function() n = tostring(a:GetName() or ""):lower() end)
+        if n:find("flipper", 1, true) and not n:find("sensor", 1, true) then
+            pcall(function() fn = tostring(a:GetFullName() or "") end)
+            if fn:find(prefix, 1, true) then
+                local w
+                pcall(function() w = a:Call("K2_GetActorLocation") end)
+                if w then
+                    local x, _, z = fm.world_to_struct(w)
+                    if x and math.abs(x) < 1 and math.abs(z) < 2 then pts[#pts + 1] = { x, z } end
+                end
+            end
+        end
+    end
+    if #pts < 2 then return nil end
+    local maxz = -1e9
+    for _, p in ipairs(pts) do if p[2] > maxz then maxz = p[2] end end
+    local xl, xr, n = 1e9, -1e9, 0
+    for _, p in ipairs(pts) do
+        if p[2] >= maxz - 0.03 then
+            n = n + 1
+            if p[1] < xl then xl = p[1] end
+            if p[1] > xr then xr = p[1] end
+        end
+    end
+    -- Need a left and a right flipper with a real gap between them.
+    if n < 2 or (xr - xl) < 0.05 then return nil end
+    return maxz + DRAIN_MARGIN, xl, xr
+end
+
+local physics_save_on = false
+local function start_physics_ball_save()
+    if physics_save_on then return end
+    physics_save_on = true
+    LoopAsync(16, function()
+        if _G._PFX_CHEATS_GEN ~= CHEATS_GEN then physics_save_on = false; return true end
+        if not cheats.infinite_ball_save then return false end
+        local core = rawget(_G, "PFXCore")
+        if not core then return false end
+        local S = core.get_S()
+        if not S or S == 0 then return false end
+        local now = os.clock()
+        if drain_zone.S ~= S then
+            drain_zone.z = nil
+            if now >= drain_zone.next_try then
+                drain_zone.next_try = now + 2.0
+                local z, xl, xr = compute_drain_zone()
+                if z then
+                    drain_zone.S, drain_zone.z, drain_zone.xl, drain_zone.xr = S, z, xl, xr
+                    save_cooldown = {}
+                    Log(string.format("%s: [BallSave] drain zone z>%.3f x %.3f..%.3f", TAG, z, xl, xr))
+                end
+            end
+        end
+        local zone_z = drain_zone.z
+        if not zone_z then return false end
+        core.each_ball(function(_, bs, h)
+            if (MemReadU8(bs + 0xE2) & 0xFF) == 0 then return end   -- not the in-play ball
+            if (MemReadU8(h + 0x4A) & 0xFF) ~= 0 then return end    -- held by a kicker
+            local x, y, z = MemReadFloat(bs), MemReadFloat(bs + 4), MemReadFloat(bs + 8)
+            if not (x == x and y == y and z == z) then return end
+            if y < -0.05 then return end                               -- already in the trough
+            if z < zone_z or x < drain_zone.xl - 0.01 or x > drain_zone.xr + 0.01 then return end
+            if (now - (save_cooldown[bs] or -10)) < 0.5 then return end
+            save_cooldown[bs] = now
+            local vx0, vz0 = MemReadFloat(bs + 0x38), MemReadFloat(bs + 0x40)
+            MemWriteFloat(bs + 0, 0.0)
+            MemWriteFloat(bs + 4, y + 0.03)
+            MemWriteFloat(bs + 8, 0.0)
+            MemWriteFloat(bs + 0x38, 0.0)
+            MemWriteFloat(bs + 0x3C, 0.0)
+            MemWriteFloat(bs + 0x40, 0.0)
+            stats.ball_saves = stats.ball_saves + 1
+            local msg = string.format("t=%.2f bs=%X caught at (%.3f,%.3f,%.3f) v=(%.2f,%.2f)",
+                now, bs, x, y, z, vx0, vz0)
+            local ring = _G._PFX_BALLSAVE_LOG or {}
+            _G._PFX_BALLSAVE_LOG = ring
+            ring[#ring + 1] = msg
+            if #ring > 50 then table.remove(ring, 1) end
+            Log(TAG .. ": [BallSave] " .. msg .. " saves=" .. stats.ball_saves)
+        end)
+        return false
+    end)
+end
+start_physics_ball_save()
 
 -- Post-hook on OnGameEnd: if ball save enabled and game ends, restart
 -- (catches cases where drain slipped through state hook)
