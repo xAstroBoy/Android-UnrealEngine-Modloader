@@ -951,6 +951,18 @@ _G.PFX_FingerMode = {
   end,
   tune = function(g, v) if g then STEER_GAIN = g end if v then STEER_VMAX = v end end,
   get_S = get_S,
+  -- World location (FVector-like {X,Y,Z}) -> ball struct space for the current
+  -- table, including the per-table calibration. nil until a cabinet is found.
+  world_to_struct = function(w)
+    local cab = get_cabinet(); if not cab or not w then return nil end
+    local sx, sy, sz = hand_to_struct(cab, w)
+    if not sx then return nil end
+    if cal_cab == cab then
+      sx, sy, sz = sx + cal_corr[1], sy + cal_corr[2], sz + cal_corr[3]
+    end
+    return sx, sy, sz
+  end,
+  is_calibrated = function() return cal_cab ~= nil and cal_cab == cab_cache end,
 }
 
 setup_hooks()
