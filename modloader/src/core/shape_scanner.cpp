@@ -21,7 +21,9 @@
 #include <unordered_map>
 #include <dlfcn.h>
 #include <elf.h>
+#include <fcntl.h>
 #include <link.h>
+#include <unistd.h>
 
 namespace shape
 {
@@ -89,7 +91,12 @@ namespace shape
     }
 
     // ── engine mapping ──────────────────────────────────────────────────────
-    struct Region { uintptr_t start, end; };
+    struct Region
+    {
+        uintptr_t start, end;
+        uint64_t file_off = 0;   // offset of `start` inside the backing file
+        std::string path;        // backing file (the .so, or the APK it is stored in)
+    };
     static std::vector<Region> exec_regions(uintptr_t &base)
     {
         std::vector<Region> out;
@@ -97,17 +104,95 @@ namespace shape
         const std::string lib = game_profile::engine_lib_name();
         FILE *f = fopen("/proc/self/maps", "r");
         if (!f) return out;
-        char line[512];
+        char line[1024];
         while (fgets(line, sizeof(line), f))
         {
             if (!strstr(line, lib.c_str())) continue;
             uintptr_t s = 0, e = 0; char perms[5] = {0};
-            if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s", &s, &e, perms) != 3) continue;
+            unsigned long long off = 0; int path_at = 0;
+            if (sscanf(line, "%" SCNxPTR "-%" SCNxPTR " %4s %llx %*s %*s %n",
+                       &s, &e, perms, &off, &path_at) < 4) continue;
             if (base == 0 || s < base) base = s;
-            if (perms[0] == 'r' && perms[2] == 'x' && e > s) out.push_back({s, e});
+            if (perms[0] == 'r' && perms[2] == 'x' && e > s)
+            {
+                Region r{s, e, off, std::string()};
+                if (path_at > 0)
+                {
+                    r.path = line + path_at;
+                    while (!r.path.empty() && (r.path.back() == '\n' || r.path.back() == ' '))
+                        r.path.pop_back();
+                }
+                out.push_back(std::move(r));
+            }
         }
         fclose(f);
         return out;
+    }
+
+    // ── pristine code source ────────────────────────────────────────────────
+    // Live .text is patched by every inline hook (Dobby rewrites the first
+    // words of a hooked function). Scanning it made a shape that covers a
+    // hooked prologue score low, and a miss is cached for the whole build,
+    // so one rescan after mods had hooked left a native disabled until the
+    // cache was cleared. The bytes are read from the file behind the mapping
+    // instead: the same code the build shipped, whatever is hooked now.
+    struct Pristine
+    {
+        int fd = -1;
+        uint64_t file_off = 0;
+        uintptr_t start = 0, end = 0;
+        Pristine() = default;
+        Pristine(const Pristine &) = delete;
+        Pristine &operator=(const Pristine &) = delete;
+        ~Pristine() { if (fd >= 0) close(fd); }
+        bool read(uintptr_t addr, void *dst, size_t n) const
+        {
+            if (fd < 0 || addr < start || addr + n > end) return false;
+            const uint64_t at = file_off + (addr - start);
+            size_t got = 0;
+            while (got < n)
+            {
+                ssize_t r = pread(fd, static_cast<char *>(dst) + got, n - got, (off_t)(at + got));
+                if (r <= 0) return false;
+                got += (size_t)r;
+            }
+            return true;
+        }
+    };
+
+    // Opens the backing file and proves it is the mapped code: a sample of
+    // pages must match live memory almost everywhere (hooks touch a few words
+    // only). A mismatch (replaced file, "(deleted)" path, unreadable APK)
+    // leaves fd < 0 and the caller falls back to live memory.
+    static bool open_pristine(const Region &r, Pristine &p)
+    {
+        if (r.path.empty() || r.path[0] != '/') return false;
+        int fd = open(r.path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        p.fd = fd; p.file_off = r.file_off; p.start = r.start; p.end = r.end;
+        const size_t page = 4096, nwords = page / 4;
+        std::vector<uint32_t> disk(nwords);
+        size_t checked = 0, differ = 0;
+        const size_t span = r.end - r.start;
+        for (int k = 0; k < 16; k++)
+        {
+            uintptr_t a = r.start + ((span / 16) * k & ~(uintptr_t)(page - 1));
+            if (a + page > r.end) break;
+            if (!p.read(a, disk.data(), page)) { close(fd); p.fd = -1; return false; }
+            safe_call::execute([&]() {
+                const uint32_t *live = reinterpret_cast<const uint32_t *>(a);
+                for (size_t i = 0; i < nwords; i++) differ += (live[i] != disk[i]);
+            }, "shape_pristine_check");
+            checked += nwords;
+        }
+        if (checked == 0 || differ * 100 > checked) // > 1% different: not this code
+        {
+            logger::log_warn("SHAPE", "backing file %s does not match mapped code (%zu/%zu words differ); scanning live memory",
+                             r.path.c_str(), differ, checked);
+            close(fd); p.fd = -1;
+            return false;
+        }
+        return true;
     }
 
     static uintptr_t engine_base()
@@ -336,6 +421,38 @@ namespace shape
         std::vector<Result> res(specs.size());
         const uintptr_t base = engine_base();
 
+        // Code sources, opened only when something is not cached.
+        uintptr_t lib_base = 0;
+        std::vector<Region> regions;
+        std::vector<std::unique_ptr<Pristine>> pristine;
+        bool sources_ready = false, all_pristine = false;
+        auto ensure_sources = [&]() {
+            if (sources_ready) return;
+            sources_ready = true;
+            regions = exec_regions(lib_base);
+            all_pristine = !regions.empty();
+            for (const auto &r : regions)
+            {
+                auto p = std::make_unique<Pristine>();
+                if (!open_pristine(r, *p)) { p.reset(); all_pristine = false; }
+                pristine.push_back(std::move(p));
+            }
+            logger::log_info("SHAPE", "code source: %s", all_pristine ? "backing file (hooks ignored)" : "live memory");
+        };
+        // Reads n words at addr from the pristine file, else from live memory.
+        auto read_words = [&](uintptr_t addr, uint32_t *dst, size_t n) -> bool {
+            for (size_t ri = 0; ri < regions.size(); ri++)
+            {
+                const Region &r = regions[ri];
+                if (addr < r.start || addr + n * 4 > r.end) continue;
+                if (pristine[ri] && pristine[ri]->read(addr, dst, n * 4)) return true;
+                bool ok = false;
+                safe_call::execute([&]() { memcpy(dst, reinterpret_cast<const void *>(addr), n * 4); ok = true; }, "shape_read_live");
+                return ok;
+            }
+            return false;
+        };
+
         std::vector<Prepared> prep;
         std::vector<size_t> owner; // prep index -> spec index
         size_t max_len = 0;
@@ -354,11 +471,11 @@ namespace shape
             // The reference build itself: an exact shape at the hint RVA.
             if (s.hint_rva && base)
             {
-                std::vector<uint32_t> scratch(s.words.size());
+                ensure_sources();
+                std::vector<uint32_t> scratch(s.words.size()), window(s.words.size());
                 double sc = 0.0;
-                safe_call::execute([&]() {
-                    sc = score_window(p, reinterpret_cast<const uint32_t *>(base + s.hint_rva), scratch.data());
-                }, "shape_hint");
+                if (read_words(base + s.hint_rva, window.data(), window.size()))
+                    sc = score_window(p, window.data(), scratch.data());
                 if (sc >= 0.9999)
                 {
                     res[i].addr = finish(s, base + s.hint_rva);
@@ -392,17 +509,39 @@ namespace shape
         std::vector<Best> best(prep.size());
         std::vector<uint32_t> scratch(max_len);
 
-        uintptr_t lib_base = 0;
-        auto regions = exec_regions(lib_base);
+        ensure_sources();
         auto t0 = std::chrono::steady_clock::now();
-        for (const auto &r : regions)
+        const size_t CHUNK = 1u << 18; // words per pread (1 MiB)
+        std::vector<uint32_t> buf;
+        for (size_t ri = 0; ri < regions.size(); ri++)
         {
-            const uint32_t *text = reinterpret_cast<const uint32_t *>(r.start);
+            const Region &r = regions[ri];
             const size_t nw = (r.end - r.start) / 4;
-            auto sr = safe_call::execute([&]() {
-                for (size_t i = 0; i < nw; i++)
+            Pristine *pf = pristine[ri].get();
+            for (size_t cs = 0; cs < nw; cs += CHUNK)
+            {
+            const size_t ce = std::min(nw, cs + CHUNK);
+            // Windows anchored in [cs, ce) start up to max_len words before cs
+            // and end up to max_len words after ce.
+            const size_t bf = cs > max_len ? cs - max_len : 0;
+            const size_t bl = std::min(nw, ce + max_len);
+            const uint32_t *src = reinterpret_cast<const uint32_t *>(r.start);
+            size_t src_off = 0; // text(j) == src[j - src_off]
+            if (pf)
+            {
+                buf.resize(bl - bf);
+                if (pf->read(r.start + bf * 4, buf.data(), (bl - bf) * 4)) { src = buf.data(); src_off = bf; }
+                else
                 {
-                    const uint32_t w = text[i];
+                    logger::log_warn("SHAPE", "pread of %s failed at 0x%lX; scanning live memory", r.path.c_str(), r.start + bf * 4);
+                    pf = nullptr; all_pristine = false;
+                }
+            }
+            auto text = [&](size_t j) -> const uint32_t * { return src + (j - src_off); };
+            auto sr = safe_call::execute([&]() {
+                for (size_t i = cs; i < ce; i++)
+                {
+                    const uint32_t w = *text(i);
                     const uint32_t k = w & classify_mask(w);
                     const uint32_t b = fbit(k);
                     if (!(filter[b >> 6] & (1ULL << (b & 63)))) continue;
@@ -420,11 +559,11 @@ namespace shape
                         bool seen = false;
                         for (uint32_t e = 0; e < ref.apos; e++)
                         {
-                            uint32_t x = text[start + p.anchors[e]];
+                            uint32_t x = *text(start + p.anchors[e]);
                             if ((x & classify_mask(x)) == p.anchor_keys[e]) { seen = true; break; }
                         }
                         if (seen) continue;
-                        double sc = score_window(p, text + start, scratch.data());
+                        double sc = score_window(p, text(start), scratch.data());
                         Best &bb = best[ref.prep];
                         if (sc < p.spec->min_score * 0.75) continue;
                         bb.cands++;
@@ -434,7 +573,11 @@ namespace shape
                 }
             }, "shape_scan");
             if (!sr.ok)
+            {
+                all_pristine = false;
                 logger::log_warn("SHAPE", "scan of 0x%lX-0x%lX faulted: %s", r.start, r.end, sr.error_msg.c_str());
+            }
+            }
         }
         auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
 
@@ -454,7 +597,10 @@ namespace shape
             logger::log_info("SHAPE", "%s: %s best=%.3f second=%.3f cands=%d -> 0x%lX (rva 0x%lX)",
                              s.name.c_str(), out.source, bb.best, bb.second, bb.cands,
                              out.addr, out.addr ? out.addr - base : 0);
-            store_cache_locked(cache_key(s), out.addr ? out.addr - base : 0);
+            // A miss from hooked live bytes may be a hook, not a changed build:
+            // cache it only when the scan saw the shipped code.
+            if (out.addr || all_pristine)
+                store_cache_locked(cache_key(s), out.addr ? out.addr - base : 0);
         }
         logger::log_info("SHAPE", "batch of %zu signature(s) scanned in %lld ms (build %s)",
                          prep.size(), (long long)ms, build_key().c_str());
