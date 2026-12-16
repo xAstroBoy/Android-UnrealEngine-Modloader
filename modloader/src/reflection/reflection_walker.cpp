@@ -805,6 +805,57 @@ namespace reflection
         }
     }
 
+    // ═══ FBoolProperty extras layout (FieldSize/ByteOffset/ByteMask/FieldMask) ═══
+    // The four uint8 extras pack directly after the FProperty base, whose size
+    // differs between builds (stock UE5 0x70, PFX VR 1.13 0x74, UE4 0x78).
+    // Pick the base where every sampled bool is a valid encoding:
+    //   FieldSize in {1,2,4,8}, ByteOffset < FieldSize,
+    //   ByteMask a single bit (bitfield) with FieldMask == ByteMask,
+    //   or a native bool with ByteMask == FieldMask == 0xFF.
+    static void detect_bool_layout(const ue::FField *first)
+    {
+        static bool locked = false;
+        if (locked || !first)
+            return;
+        const uint32_t bases[] = {0x70, 0x74, 0x78, 0x7C};
+        int best = -1, best_score = 0, runner_up = 0;
+        for (int c = 0; c < 4; ++c)
+        {
+            int valid = 0, invalid = 0, bitfields = 0;
+            for (const ue::FField *f = first; f && is_readable_ptr(f) && valid + invalid < 24; f = ue::ffield_get_next(f))
+            {
+                if (classify_property(f) != PropType::BoolProperty)
+                    continue;
+                uint8_t fs = ue::read_field<uint8_t>(f, bases[c]);
+                uint8_t bo = ue::read_field<uint8_t>(f, bases[c] + 1);
+                uint8_t bm = ue::read_field<uint8_t>(f, bases[c] + 2);
+                uint8_t fm = ue::read_field<uint8_t>(f, bases[c] + 3);
+                bool size_ok = fs == 1 || fs == 2 || fs == 4 || fs == 8;
+                bool single_bit = bm != 0 && (bm & (bm - 1)) == 0;
+                bool ok = size_ok && bo < fs &&
+                          ((single_bit && fm == bm) || (bm == 0xFF && fm == 0xFF));
+                if (ok) { ++valid; if (single_bit) ++bitfields; }
+                else ++invalid;
+            }
+            if (valid < 2 || invalid > 0)
+                continue;
+            int score = valid * 4 + bitfields;
+            if (score > best_score) { runner_up = best_score; best_score = score; best = c; }
+            else if (score > runner_up) runner_up = score;
+        }
+        if (best < 0 || best_score == runner_up)
+            return; // not enough bools here, or ambiguous: try the next struct
+        uint32_t b = bases[best];
+        if (ue::fprop::BOOL_FIELD_SIZE_OFF() != b)
+            logger::log_info("REFLECT", "FBoolProperty extras auto-selected at +0x%X (was +0x%X) score=%d",
+                             b, ue::fprop::BOOL_FIELD_SIZE_OFF(), best_score);
+        ue::fprop::BOOL_FIELD_SIZE_OFF() = b;
+        ue::fprop::BOOL_BYTE_OFFSET_OFF() = b + 1;
+        ue::fprop::BOOL_BYTE_MASK_OFF() = b + 2;
+        ue::fprop::BOOL_FIELD_MASK_OFF() = b + 3;
+        locked = true;
+    }
+
     // ═══ Walk properties of a UStruct ═══════════════════════════════════════
     std::vector<PropertyInfo> walk_properties(const ue::UStruct *ustruct, bool include_inherited)
     {
@@ -896,6 +947,7 @@ namespace reflection
                                      l.dim, l.size, l.flags, l.offset, best_score, best_score-runner_up);
                 }
             }
+            detect_bool_layout(field);
             while (field && is_readable_ptr(field))
             {
                 PropType pt = classify_property(field);
