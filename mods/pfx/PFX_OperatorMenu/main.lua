@@ -236,6 +236,13 @@ local DOOR_OPEN_SET = true
 local BTN = { enter = 0x80, up = 0x40, down = 0x20, escape = 0x10, coin = 0x01 }
 
 local function wpc_live() return machine_ok(ST.wpc) end
+local function s11_live() return machine_ok(ST.s11) end
+local function s11_rom()
+  if not s11_live() then return 0 end
+  local r = MemReadU64(ST.s11 + 0xF8)
+  return heap(r) and r or 0
+end
+local S11_DIRECT_OFF = 0x13A -- b0=AUTO-UP(0x01), b1=ADVANCE(0x02), b2=HS-RESET(0x04), b3=COIN(0x08)
 local function door_write(open)
   if not wpc_live() then return end
   pcall(function()
@@ -267,7 +274,34 @@ end
 
 -- Tap a cabinet service button (~180ms), auto-holding the door open first.
 local function tap(name)
-  if not wpc_live() then return false, "no WPC machine (play a Williams table)" end
+  if not wpc_live() then
+    local rom = s11_rom()
+    if rom == 0 then return false, "no Williams machine (play a Williams table)" end
+    unharden()
+    local hold_mask, rest_mask
+    if name == "enter" or name == "up" then
+      hold_mask, rest_mask = 0x03, 0x01 -- AUTO-UP + ADVANCE
+    elseif name == "down" then
+      hold_mask, rest_mask = 0x02, 0x00 -- MANUAL-DOWN + ADVANCE
+    elseif name == "escape" then
+      hold_mask, rest_mask = 0x04, 0x00 -- HIGH SCORE RESET / back
+    elseif name == "coin" then
+      hold_mask, rest_mask = 0x08, 0x00 -- LEFT COIN
+    else
+      return false, "unknown S11 button " .. tostring(name)
+    end
+    local held = 0
+    LoopAsync(8, function()
+      held = held + 1
+      local r = s11_rom()
+      if r == 0 then return true end
+      pcall(function()
+        MemWriteU8(r + S11_DIRECT_OFF, (held <= 10) and hold_mask or rest_mask)
+      end)
+      return held > 16
+    end)
+    return true, "S11 " .. name .. " tapped"
+  end
   local bit = BTN[name]; if not bit then return false, "unknown button " .. tostring(name) end
   unharden()
   set_door(true)                              -- ensure the door is held open
@@ -289,11 +323,18 @@ end
 
 -- panic: release the door AND all cabinet buttons
 local function release_all()
-  if not wpc_live() then return false, "no WPC machine" end
   set_door(false)
   ST.bind_on = false
-  pcall(function() MemWriteU8(ST.wpc + COIN_BYTE, 0) end)
-  return true, "coin door released + buttons cleared"
+  if wpc_live() then
+    pcall(function() MemWriteU8(ST.wpc + COIN_BYTE, 0) end)
+    return true, "WPC coin door released + buttons cleared"
+  end
+  local rom = s11_rom()
+  if rom ~= 0 then
+    pcall(function() MemWriteU8(rom + S11_DIRECT_OFF, 0) end)
+    return true, "S11 direct switches cleared"
+  end
+  return false, "no Williams machine"
 end
 
 -- ── Quest controller binding ─────────────────────────────────────────────────
