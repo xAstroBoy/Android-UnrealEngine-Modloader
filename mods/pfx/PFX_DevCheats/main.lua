@@ -835,12 +835,24 @@ LoopAsync(32, function()
         _ft_last_idx = -1
       end
     end
-    -- Auto-dismiss guideMsg splash once table is unpaused (Settings closed)
+    -- Auto-dismiss guideMsg / Welcome splash so it lands straight on Main Menu
     if (now - _last_guide_dismiss) > 0.4 then
       local cur = opmenu_current() or ""
       if cur == "test2" or cur:lower():find("guide") then
         _last_guide_dismiss = now
         opmenu_nav("enter")
+      elseif cur == "Welcome" then
+        _last_guide_dismiss = now
+        local opm = opmenu_ptr()
+        local g = (opm ~= 0) and MemReadU64(opm + OFF_OPM_GUI) or 0
+        local nxt = is_heap_ptr(g) and MemReadU64(g + 0xE8) or 0
+        if is_heap_ptr(nxt) then
+          local vt = MemReadU64(nxt)
+          local fn = (vt and vt > 0x1000000000) and MemReadU64(vt + 0xD0) or 0
+          if fn > 0x1000000000 then
+            ExecuteInGameThread(function() pcall(function() CallNative(IntToPtr(fn), "vp", IntToPtr(nxt)) end) end)
+          end
+        end
       end
     end
     if btn and not xy_both then
