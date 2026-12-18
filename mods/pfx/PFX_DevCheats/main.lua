@@ -452,34 +452,7 @@ local function resolve_texture2d(addr)
   return nil
 end
 
-local _saved_sub_addr = 0
-local _saved_sub_2290 = nil
-
-local function set_sub_dmd_override(enable)
-  local gh = get_cached_gh()
-  if not gh then return end
-  local gha = PtrToInt(gh:GetAddress())
-  local sub = MemReadU64(gha + 0x2A0)
-  if not is_heap_ptr(sub) then return end
-  if enable then
-    if _saved_sub_addr ~= sub then
-      _saved_sub_addr = sub
-      _saved_sub_2290 = MemReadU32(sub + 0x2290)
-    end
-    if MemReadU32(sub + 0x2290) == 0 then
-      pcall(function() MemWriteU32(sub + 0x2290, 1) end)
-    end
-  else
-    if _saved_sub_addr == sub and _saved_sub_2290 ~= nil then
-      pcall(function() MemWriteU32(sub + 0x2290, _saved_sub_2290) end)
-    end
-    _saved_sub_addr = 0
-    _saved_sub_2290 = nil
-  end
-end
-
 local function restore_native_dmd_texture()
-  pcall(set_sub_dmd_override, false)
   local st = _G._ZEN_DMD_STATE
   if not _dmd_bound and not (st and st.img) then return end
   _dmd_bound = false
@@ -507,15 +480,18 @@ local function sync_native_dmd_texture()
   end
   local s = get_S()
   if s ~= _cached_S then reset_dmd_caches(s) end
-  -- On WidgetDisplay / LCD tables (e.g. Godzilla), Zen skips updating the
-  -- DotMatrix UTexture2D unless sub+0x2290 is set to 1 (which makes
-  -- IsWidgetDisplay() return 0 and GetDotMatrixIndex() return 3!).
-  pcall(set_sub_dmd_override, true)
   local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
   if base == 0 then return end
   local gh = get_cached_gh()
   if not gh then return end
   local gha = PtrToInt(gh:GetAddress())
+  -- Keep sub+0x2290 = 1 while OperatorMenu is open so Zen's display tick
+  -- continuously updates the 512x128 DotMatrix texture (dmd3) even after
+  -- splash transitions like test1/Welcome that otherwise clear sub+0x2290!
+  local sub = MemReadU64(gha + 0x2A0)
+  if is_heap_ptr(sub) and MemReadU32(sub + 0x2290) == 0 then
+    pcall(function() MemWriteU32(sub + 0x2290, 1) end)
+  end
   local vt = MemReadU64(gha)
   local fn_idx = (vt and vt > 0x1000000000) and MemReadU64(vt + 0x400) or 0
   if fn_idx == 0 then return end
@@ -678,6 +654,8 @@ pcall(patch_opmenu_raw_input)
 
 local opmenu_open, opmenu_exit, opmenu_nav
 local pause_table_timers, resume_table_timers
+local _opm_exiting = false
+local _saved_gm70 = nil
 local _zloop_n = 0
 local _last_guide_dismiss = 0
 local _xy_hold_start = nil
@@ -826,8 +804,22 @@ LoopAsync(32, function()
     _xy_fired = false
   end
 
-  if opmenu_is_open() then
+  if opmenu_is_open() and not _opm_exiting then
     pcall(sync_native_dmd_texture)
+    -- Continuously keep non-OperatorMenu Group[8] attract/gameplay timers paused
+    -- and GameManager attract flag cleared so NO table attract light show can
+    -- ever start or re-trigger while OperatorMenu / Lamp / Flasher Test is open!
+    do
+      local s = get_S()
+      if s ~= 0 then
+        pcall(pause_table_timers, s)
+        local gm = MemReadU64(s + 0x598)
+        if is_heap_ptr(gm) and MemReadU8(gm + 0x70) ~= 0 then
+          if _saved_gm70 == nil then _saved_gm70 = MemReadU8(gm + 0x70) end
+          pcall(function() MemWriteU8(gm + 0x70, 0) end)
+        end
+      end
+    end
     -- Keep Flasher Test flashing automatically when entered or index changes
     do
       local opm = opmenu_ptr()
@@ -892,9 +884,15 @@ LoopAsync(32, function()
     end
   else
     _ft_last_gui, _ft_last_idx = 0, -1
-    -- Resume paused Group[8] timers if user exited via Zen's own "DO YOU WANT TO EXIT?" prompt
+    -- Resume paused Group[8] timers & GameManager flag if user exited via Zen's own prompt
     if _G._ZEN_PAUSED_TIMERS and next(_G._ZEN_PAUSED_TIMERS) ~= nil then
       pcall(resume_table_timers)
+    end
+    if _saved_gm70 ~= nil then
+      local s = get_S()
+      local gm = (s ~= 0) and MemReadU64(s + 0x598) or 0
+      if is_heap_ptr(gm) then pcall(function() MemWriteU8(gm + 0x70, _saved_gm70) end) end
+      _saved_gm70 = nil
     end
     -- Check cheap boolean operator_on() FIRST — NEVER call oapi.ready() every 32ms!
     local oapi = rawget(_G, "PFX_Operator")
@@ -949,12 +947,12 @@ LoopAsync(32, function()
   return false
 end)
 
-local _saved_gm70 = nil
 _G._ZEN_PAUSED_TIMERS = _G._ZEN_PAUSED_TIMERS or {}
 
 -- Pause/resume Group[8] (table attract/gameplay Timer nodes @ S+0x220) while
 -- OperatorMenu is open so attract-mode light timers (e.g. StartLampFx01 /
 -- LampFxChangeTime) never re-trigger table light shows over Lamp/Flasher Test!
+-- Skips OperatorMenu's own timers so Welcome/splash screens work normally.
 pause_table_timers = function(s)
   if not is_heap_ptr(s) then return end
   local grp = s + 0x120 + 8 * 0x20
@@ -964,8 +962,11 @@ pause_table_timers = function(s)
   for i = 0, cnt - 1 do
     local node = MemReadU64(ptr + i * 8)
     if is_heap_ptr(node) and MemReadU8(node + 9) ~= 0 then
-      _G._ZEN_PAUSED_TIMERS[node] = MemReadU8(node + 9)
-      pcall(function() MemWriteU8(node + 9, 0) end)
+      local nm = read_yup_str(node - 0x48 + 0x28)
+      if not nm:find("OperatorMenu", 1, true) then
+        _G._ZEN_PAUSED_TIMERS[node] = MemReadU8(node + 9)
+        pcall(function() MemWriteU8(node + 9, 0) end)
+      end
     end
   end
 end
@@ -988,14 +989,14 @@ opmenu_open = function()
     -- running LampHandlers/LightControllers so Lamp/Flasher Test has 100%
     -- exclusive control of playfield lights with zero interference!
     pcall(function() MemWriteU8(s + 0x1140, 0) end)
-    pcall(pause_table_timers, s)
     local gm = MemReadU64(s + 0x598)
     if is_heap_ptr(gm) then
-      _saved_gm70 = MemReadU8(gm + 0x70)
+      if _saved_gm70 == nil then _saved_gm70 = MemReadU8(gm + 0x70) end
       pcall(function() MemWriteU8(gm + 0x70, 0) end)
     end
-    pcall(function() CallNative(IntToPtr(base + RVA_LM_STOPALL), "vp", IntToPtr(s + 0x6E8)) end)
     pcall(function() CallNative(IntToPtr(base + RVA_OPM_ENTER), "vp", IntToPtr(s)) end)
+    pcall(pause_table_timers, s)
+    pcall(function() CallNative(IntToPtr(base + RVA_LM_STOPALL), "vp", IntToPtr(s + 0x6E8)) end)
   end)
   -- Auto-dismiss the initial guideMsg splash so it lands straight on Main Menu
   ExecuteWithDelay(180, function()
@@ -1021,6 +1022,7 @@ opmenu_exit = function()
   local opm, s = opmenu_ptr()
   local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
   if s == 0 or base == 0 then return false, "No table" end
+  _opm_exiting = true
   ExecuteInGameThread(function()
     pcall(resume_table_timers)
     if _saved_gm70 ~= nil then
@@ -1029,8 +1031,9 @@ opmenu_exit = function()
       _saved_gm70 = nil
     end
     pcall(function() CallNative(IntToPtr(base + RVA_OPM_EXIT), "vp", IntToPtr(s)) end)
+    pcall(restore_native_dmd_texture)
+    _opm_exiting = false
   end)
-  restore_native_dmd_texture()
   Log(TAG .. ": Zen OperatorMenu EXIT")
   return true, "OpMenu Exited"
 end
@@ -1043,6 +1046,17 @@ opmenu_nav = function(dir)
   if opm == 0 then return false, "No OpMenu" end
   local gui = MemReadU64(opm + OFF_OPM_GUI)
   if not is_heap_ptr(gui) then return false, "Open OpMenu first" end
+  -- If user confirms "EXIT" on Zen's exit-confirmation YesNo prompt
+  -- (areyousure_install_05 / "biztos?"), run our full opmenu_exit() so
+  -- opm+0xB8, Group[8] timers, and the LCD canvas all restore cleanly!
+  if dir == "enter" then
+    local gnm = read_yup_str(gui + 0x28)
+    local glb = read_yup_str(gui + 0x68)
+    if (gnm:find("areyousure_install_05", 1, true) or glb == "biztos?")
+       and MemReadU8(gui + 0xD0) == MemReadU8(gui + 0xC0) then
+      return opmenu_exit()
+    end
+  end
   local vt = MemReadU64(gui)
   if not vt or vt < 0x1000000000 then return false, "Bad vtable" end
   local fn = MemReadU64(vt + voff)
