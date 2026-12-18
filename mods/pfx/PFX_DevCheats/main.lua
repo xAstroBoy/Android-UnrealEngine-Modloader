@@ -372,11 +372,14 @@ local OP_ARM64_NOP       = 0xD503201F
 local RVA_SKIP_GAME_DMD  = 0x59A36B0
 local OP_GAME_DMD_ORIG   = 0xF942EA74 -- ldr x20, [x19, #0x5d0]
 local OP_GAME_DMD_SKIP   = 0x14000013 -- b #0x59a36fc (skip gameplay DMD tick/clear/render)
+local RVA_SKIP_RT_RESIZE = 0x5EA31D0
+local OP_RT_RESIZE_ORIG  = 0x394FE668 -- ldrb w8, [x19, #0x3f9]
+local OP_RT_RESIZE_SKIP  = 0x14000042 -- b #0x5ea32d8 (skip CanvasRenderTarget2D::ResizeTarget per-frame flicker!)
 local _opmode_locked     = false
 
--- Lock/unlock sub+0x2290 = 1 AND skip S::tick's gameplay DMD clear/render block
--- (@ +0x59A36B0..0x59A36F8) while OperatorMenu is open so special_scoredisplay /
--- attract DMD layers NEVER fight or clear OperatorMenu's dmd3 texture!
+-- Lock/unlock sub+0x2290 = 1, skip S::tick's gameplay DMD clear/render block,
+-- and skip WidgetDisplay's per-frame CanvasRenderTarget2D::ResizeTarget while
+-- OperatorMenu is open so LCD tables render at full FPS with ZERO flicker!
 local function patch_u32_toggle(addr, want, orig, alt)
   local cur = MemReadU32(addr)
   if cur ~= want and (cur == orig or cur == alt) then
@@ -393,6 +396,7 @@ local function set_opmode_lock(lock, sub)
   if base == 0 then return end
   patch_u32_toggle(base + RVA_SET_OPMODE_STR, lock and OP_ARM64_NOP or OP_SET_OPMODE_ORIG, OP_SET_OPMODE_ORIG, OP_ARM64_NOP)
   patch_u32_toggle(base + RVA_SKIP_GAME_DMD,  lock and OP_GAME_DMD_SKIP or OP_GAME_DMD_ORIG, OP_GAME_DMD_ORIG, OP_GAME_DMD_SKIP)
+  patch_u32_toggle(base + RVA_SKIP_RT_RESIZE, lock and OP_RT_RESIZE_SKIP or OP_RT_RESIZE_ORIG, OP_RT_RESIZE_ORIG, OP_RT_RESIZE_SKIP)
   _opmode_locked = lock
   if is_heap_ptr(sub) then
     pcall(function() MemWriteU32(sub + 0x2290, lock and 1 or 0) end)
@@ -504,6 +508,7 @@ local function restore_native_dmd_texture()
     for _, item in ipairs(hid) do
       if item.w and item.w.IsValid and item.w:IsValid() then
         pcall(function() item.w:Call("SetVisibility", item.vis) end)
+        pcall(function() item.w:Call("SetRenderOpacity", item.opa or 1.0) end)
       end
     end
   end)
@@ -593,10 +598,13 @@ local function sync_native_dmd_texture()
       pcall(function() ch = canvas:Call("GetChildAt", i) end)
       if ch and ch.IsValid and ch:IsValid() then
         local vis = 0
+        local opa = 1.0
         pcall(function() vis = ch:Call("GetVisibility") or 0 end)
+        pcall(function() opa = ch:Call("GetRenderOpacity") or 1.0 end)
         if vis ~= 1 and vis ~= 2 then
-          st.hidden[#st.hidden + 1] = { w = ch, vis = vis }
+          st.hidden[#st.hidden + 1] = { w = ch, vis = vis, opa = opa }
           pcall(function() ch:Call("SetVisibility", 2) end)
+          pcall(function() ch:Call("SetRenderOpacity", 0.0) end)
         end
       end
     end
