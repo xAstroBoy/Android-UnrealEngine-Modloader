@@ -374,12 +374,19 @@ local OP_GAME_DMD_ORIG   = 0xF942EA74 -- ldr x20, [x19, #0x5d0]
 local OP_GAME_DMD_SKIP   = 0x14000013 -- b #0x59a36fc (skip gameplay DMD tick/clear/render)
 local RVA_SKIP_RT_RESIZE = 0x5EA31D0
 local OP_RT_RESIZE_ORIG  = 0x394FE668 -- ldrb w8, [x19, #0x3f9]
-local OP_RT_RESIZE_SKIP  = 0x14000042 -- b #0x5ea32d8 (skip CanvasRenderTarget2D::ResizeTarget per-frame flicker!)
+local OP_RT_RESIZE_SKIP  = 0x14000042 -- b #0x5ea32d8 (skip CanvasRenderTarget2D::ResizeTarget)
+local RVA_S_RESETALL     = 0x59A2510
+local OP_S_RESETALL_ORIG = 0xD10143FF -- sub sp, sp, #0x50 (S::resetAll: calls SetOperatorMode(0), LightManager::stopAll, ClearDMD!)
+local OP_ARM64_RET       = 0xD65F03C0 -- ret
 local _opmode_locked     = false
 
--- Lock/unlock sub+0x2290 = 1, skip S::tick's gameplay DMD clear/render block,
--- and skip WidgetDisplay's per-frame CanvasRenderTarget2D::ResizeTarget while
--- OperatorMenu is open so LCD tables render at full FPS with ZERO flicker!
+-- Lock/unlock while OperatorMenu is open:
+--  1. Block S::resetAll (+0x59A2510 -> ret) so it NEVER calls SetOperatorMode(0),
+--     LightManager::stopAll (killing Lamp/Flasher Test!), or ClearDMD (flickering DMD!)
+--  2. Keep sub+0x2290 = 1 (+0x5AE13FC -> NOP)
+--  3. Skip S::tick's gameplay DMD clear/render block (+0x59A36B0 -> b +0x59A36FC)
+--  4. Skip WidgetDisplay's per-frame ResizeTarget (+0x5EA31D0 -> b +0x5EA32D8)
+-- All 4 are cleanly restored before S::exitOperatorMenu on exit!
 local function patch_u32_toggle(addr, want, orig, alt)
   local cur = MemReadU32(addr)
   if cur ~= want and (cur == orig or cur == alt) then
@@ -394,6 +401,7 @@ end
 local function set_opmode_lock(lock, sub)
   local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
   if base == 0 then return end
+  patch_u32_toggle(base + RVA_S_RESETALL,     lock and OP_ARM64_RET or OP_S_RESETALL_ORIG, OP_S_RESETALL_ORIG, OP_ARM64_RET)
   patch_u32_toggle(base + RVA_SET_OPMODE_STR, lock and OP_ARM64_NOP or OP_SET_OPMODE_ORIG, OP_SET_OPMODE_ORIG, OP_ARM64_NOP)
   patch_u32_toggle(base + RVA_SKIP_GAME_DMD,  lock and OP_GAME_DMD_SKIP or OP_GAME_DMD_ORIG, OP_GAME_DMD_ORIG, OP_GAME_DMD_SKIP)
   patch_u32_toggle(base + RVA_SKIP_RT_RESIZE, lock and OP_RT_RESIZE_SKIP or OP_RT_RESIZE_ORIG, OP_RT_RESIZE_ORIG, OP_RT_RESIZE_SKIP)
@@ -864,18 +872,11 @@ LoopAsync(32, function()
   if opmenu_is_open() and not _opm_exiting then
     pcall(sync_native_dmd_texture)
     -- Continuously keep non-OperatorMenu Group[8] attract/gameplay timers paused
-    -- and GameManager attract flag cleared so NO table attract light show can
-    -- ever start or re-trigger while OperatorMenu / Lamp / Flasher Test is open!
+    -- so NO table attract light show can start or re-trigger while OperatorMenu
+    -- / Lamp / Flasher Test is open! (Never zero gm+0x70 — that triggers S::resetAll!)
     do
       local s = get_S()
-      if s ~= 0 then
-        pcall(pause_table_timers, s)
-        local gm = MemReadU64(s + 0x598)
-        if is_heap_ptr(gm) and MemReadU8(gm + 0x70) ~= 0 then
-          if _saved_gm70 == nil then _saved_gm70 = MemReadU8(gm + 0x70) end
-          pcall(function() MemWriteU8(gm + 0x70, 0) end)
-        end
-      end
+      if s ~= 0 then pcall(pause_table_timers, s) end
     end
     -- Keep Flasher Test flashing automatically when entered or index changes
     do
@@ -1054,15 +1055,7 @@ opmenu_open = function()
   local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
   if opm == 0 or s == 0 or base == 0 then return false, "No Zen OpMenu" end
   ExecuteInGameThread(function()
-    -- Pause Group[8] table timers + GameManager attract/game flag + stop all
-    -- running LampHandlers/LightControllers so Lamp/Flasher Test has 100%
-    -- exclusive control of playfield lights with zero interference!
     pcall(function() MemWriteU8(s + 0x1140, 0) end)
-    local gm = MemReadU64(s + 0x598)
-    if is_heap_ptr(gm) then
-      if _saved_gm70 == nil then _saved_gm70 = MemReadU8(gm + 0x70) end
-      pcall(function() MemWriteU8(gm + 0x70, 0) end)
-    end
     pcall(function() CallNative(IntToPtr(base + RVA_OPM_ENTER), "vp", IntToPtr(s)) end)
     pcall(pause_table_timers, s)
     pcall(function() CallNative(IntToPtr(base + RVA_LM_STOPALL), "vp", IntToPtr(s + 0x6E8)) end)
@@ -1093,12 +1086,10 @@ opmenu_exit = function()
   if s == 0 or base == 0 then return false, "No table" end
   _opm_exiting = true
   ExecuteInGameThread(function()
+    -- Restore S::resetAll & SetOperatorMode BEFORE calling S::exitOperatorMenu!
+    local sub = MemReadU64(s + 0x3D8)
+    pcall(set_opmode_lock, false, sub)
     pcall(resume_table_timers)
-    if _saved_gm70 ~= nil then
-      local gm = MemReadU64(s + 0x598)
-      if is_heap_ptr(gm) then pcall(function() MemWriteU8(gm + 0x70, _saved_gm70) end) end
-      _saved_gm70 = nil
-    end
     pcall(function() CallNative(IntToPtr(base + RVA_OPM_EXIT), "vp", IntToPtr(s)) end)
     pcall(restore_native_dmd_texture)
     _opm_exiting = false
