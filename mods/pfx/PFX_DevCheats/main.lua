@@ -366,6 +366,32 @@ end
 -- ZERO mesh scaling -> ZERO clipping, ZERO FindAllOf in loops -> ZERO lag!)
 local RVA_GH_GET_DMD_TEX = 0x5EB1E68
 local RVA_SUB_GET_DMD    = 0x5AE407C
+local RVA_SET_OPMODE_STR = 0x5AE13FC
+local OP_SET_OPMODE_ORIG = 0xB9229001 -- str w1, [x0, #0x2290]
+local OP_ARM64_NOP       = 0xD503201F
+local _opmode_locked     = false
+
+-- Lock/unlock sub+0x2290 = 1 while OperatorMenu is open by NOPing SetOperatorMode's
+-- store @ +0x5AE13FC (otherwise background LCD/attract scripts slam sub+0x2290 back
+-- to 0 at 30+ Hz, freezing dmd3 on a blink-OFF frame!). Restored cleanly on exit.
+local function set_opmode_lock(lock, sub)
+  local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
+  if base == 0 then return end
+  local addr = base + RVA_SET_OPMODE_STR
+  local want = lock and OP_ARM64_NOP or OP_SET_OPMODE_ORIG
+  local cur = MemReadU32(addr)
+  if cur ~= want and (cur == OP_SET_OPMODE_ORIG or cur == OP_ARM64_NOP) then
+    local page = addr & (~0xFFF)
+    if CallNativeBySymbol("mprotect", "ipii", IntToPtr(page), 4096, 7) == 0 then
+      MemWriteU32(addr, want)
+      CallNativeBySymbol("mprotect", "ipii", IntToPtr(page), 4096, 5)
+    end
+  end
+  _opmode_locked = lock
+  if is_heap_ptr(sub) then
+    pcall(function() MemWriteU32(sub + 0x2290, lock and 1 or 0) end)
+  end
+end
 -- Persist DMD overlay state in _G so hot-reloads NEVER orphan an Image or hidden siblings!
 _G._ZEN_DMD_STATE = _G._ZEN_DMD_STATE or { img = nil, hidden = {} }
 local _dmd_tex_cache = {} -- [addr] = UTexture2D
@@ -453,6 +479,11 @@ local function resolve_texture2d(addr)
 end
 
 local function restore_native_dmd_texture()
+  if _opmode_locked then
+    local gh = get_cached_gh()
+    local sub = gh and MemReadU64(PtrToInt(gh:GetAddress()) + 0x2A0) or 0
+    pcall(set_opmode_lock, false, sub)
+  end
   local st = _G._ZEN_DMD_STATE
   if not _dmd_bound and not (st and st.img) then return end
   _dmd_bound = false
@@ -485,12 +516,11 @@ local function sync_native_dmd_texture()
   local gh = get_cached_gh()
   if not gh then return end
   local gha = PtrToInt(gh:GetAddress())
-  -- Keep sub+0x2290 = 1 while OperatorMenu is open so Zen's display tick
-  -- continuously updates the 512x128 DotMatrix texture (dmd3) even after
-  -- splash transitions like test1/Welcome that otherwise clear sub+0x2290!
+  -- Lock sub+0x2290 = 1 while OperatorMenu is open so Zen's display tick
+  -- updates dmd3 at full frame rate (smooth blinking text, zero freezes!).
   local sub = MemReadU64(gha + 0x2A0)
-  if is_heap_ptr(sub) and MemReadU32(sub + 0x2290) == 0 then
-    pcall(function() MemWriteU32(sub + 0x2290, 1) end)
+  if is_heap_ptr(sub) and (not _opmode_locked or MemReadU32(sub + 0x2290) == 0) then
+    pcall(set_opmode_lock, true, sub)
   end
   local vt = MemReadU64(gha)
   local fn_idx = (vt and vt > 0x1000000000) and MemReadU64(vt + 0x400) or 0
