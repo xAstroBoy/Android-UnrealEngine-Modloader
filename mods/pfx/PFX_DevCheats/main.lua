@@ -369,24 +369,30 @@ local RVA_SUB_GET_DMD    = 0x5AE407C
 local RVA_SET_OPMODE_STR = 0x5AE13FC
 local OP_SET_OPMODE_ORIG = 0xB9229001 -- str w1, [x0, #0x2290]
 local OP_ARM64_NOP       = 0xD503201F
+local RVA_SKIP_GAME_DMD  = 0x59A36B0
+local OP_GAME_DMD_ORIG   = 0xF942EA74 -- ldr x20, [x19, #0x5d0]
+local OP_GAME_DMD_SKIP   = 0x14000013 -- b #0x59a36fc (skip gameplay DMD tick/clear/render)
 local _opmode_locked     = false
 
--- Lock/unlock sub+0x2290 = 1 while OperatorMenu is open by NOPing SetOperatorMode's
--- store @ +0x5AE13FC (otherwise background LCD/attract scripts slam sub+0x2290 back
--- to 0 at 30+ Hz, freezing dmd3 on a blink-OFF frame!). Restored cleanly on exit.
-local function set_opmode_lock(lock, sub)
-  local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
-  if base == 0 then return end
-  local addr = base + RVA_SET_OPMODE_STR
-  local want = lock and OP_ARM64_NOP or OP_SET_OPMODE_ORIG
+-- Lock/unlock sub+0x2290 = 1 AND skip S::tick's gameplay DMD clear/render block
+-- (@ +0x59A36B0..0x59A36F8) while OperatorMenu is open so special_scoredisplay /
+-- attract DMD layers NEVER fight or clear OperatorMenu's dmd3 texture!
+local function patch_u32_toggle(addr, want, orig, alt)
   local cur = MemReadU32(addr)
-  if cur ~= want and (cur == OP_SET_OPMODE_ORIG or cur == OP_ARM64_NOP) then
+  if cur ~= want and (cur == orig or cur == alt) then
     local page = addr & (~0xFFF)
     if CallNativeBySymbol("mprotect", "ipii", IntToPtr(page), 4096, 7) == 0 then
       MemWriteU32(addr, want)
       CallNativeBySymbol("mprotect", "ipii", IntToPtr(page), 4096, 5)
     end
   end
+end
+
+local function set_opmode_lock(lock, sub)
+  local base = YUP and YUP.GetLibBase and YUP.GetLibBase() or 0
+  if base == 0 then return end
+  patch_u32_toggle(base + RVA_SET_OPMODE_STR, lock and OP_ARM64_NOP or OP_SET_OPMODE_ORIG, OP_SET_OPMODE_ORIG, OP_ARM64_NOP)
+  patch_u32_toggle(base + RVA_SKIP_GAME_DMD,  lock and OP_GAME_DMD_SKIP or OP_GAME_DMD_ORIG, OP_GAME_DMD_ORIG, OP_GAME_DMD_SKIP)
   _opmode_locked = lock
   if is_heap_ptr(sub) then
     pcall(function() MemWriteU32(sub + 0x2290, lock and 1 or 0) end)
@@ -553,8 +559,21 @@ local function sync_native_dmd_texture()
   _dmd_bound = true
 
   if cur_img and cur_img.IsValid and cur_img:IsValid() then
+    -- Re-read the active front buffer synchronously ON the GameThread right before
+    -- SetBrushFromTexture so we never bind a stale backbuffer that already swapped!
     ExecuteInGameThread(function()
-      pcall(function() cur_img:Call("SetBrushFromTexture", tex, false) end)
+      if not (cur_img and cur_img.IsValid and cur_img:IsValid()) then return end
+      local live_tex = tex
+      if is_heap_ptr(sub) then
+        local dmd = CallNative(IntToPtr(base + RVA_SUB_GET_DMD), "ppi", IntToPtr(sub), 3)
+        local da = dmd and PtrToInt(dmd) or 0
+        local lti = is_heap_ptr(da) and (MemReadU64(da + 0x20) or 0) or 0
+        if lti ~= 0 then
+          local lt = _dmd_tex_cache[lti]
+          if lt and lt.IsValid and lt:IsValid() then live_tex = lt; _dmd_last_ptr = lti end
+        end
+      end
+      pcall(function() cur_img:Call("SetBrushFromTexture", live_tex, false) end)
     end)
     return
   end
