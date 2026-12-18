@@ -817,143 +817,173 @@ add("table_is_paused", "Is Paused?", "Table_Control", function()
     return true, "IsPaused: " .. tostring(paused)
 end)
 
--- ── Input Simulation (PFXPlayTableInputHandler) ─────────────────────────────
+-- ── Input Simulation (IH_PlayTable_Main_C / IH_Play_C / PFXPlayTableInputHandler)
+local function get_input_handler()
+    for _, cls in ipairs({ "IH_PlayTable_Main_C", "IH_Play_C", "PFXPlayTableInputHandler" }) do
+        local ih = FindFirstOf(cls)
+        if is_live(ih) then return ih end
+    end
+    return nil
+end
+
 add("input_left_press", "Left Flipper PRESS", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("LeftFlipperPressed") end)
     return ok, ok and ("LeftFlipperPressed") or tostring(err)
 end)
 add("input_left_release", "Left Flipper RELEASE", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("LeftFlipperReleased") end)
     return ok, ok and ("LeftFlipperReleased") or tostring(err)
 end)
 add("input_right_press", "Right Flipper PRESS", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("RightFlipperPressed") end)
     return ok, ok and ("RightFlipperPressed") or tostring(err)
 end)
 add("input_right_release", "Right Flipper RELEASE", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("RightFlipperReleased") end)
     return ok, ok and ("RightFlipperReleased") or tostring(err)
 end)
 add("input_launch_press", "Digital Launch PRESS", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("DigitalLaunchPressed") end)
     return ok, ok and ("DigitalLaunchPressed") or tostring(err)
 end)
 add("input_launch_release", "Digital Launch RELEASE", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("DigitalLaunchReleased") end)
     return ok, ok and ("DigitalLaunchReleased") or tostring(err)
 end)
 add("input_launch_pressure", "Analogue Launch 100%", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnAnalogueLaunchPressure", 1.0) end)
     return ok, ok and ("OnAnalogueLaunchPressure(1.0)") or tostring(err)
 end)
 add("input_nudge_left", "Nudge LEFT", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnNudgeGesture", -1.0, 0.0) end)
     return ok, ok and ("NudgeGesture(-1, 0)") or tostring(err)
 end)
 add("input_nudge_right", "Nudge RIGHT", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnNudgeGesture", 1.0, 0.0) end)
     return ok, ok and ("NudgeGesture(1, 0)") or tostring(err)
 end)
 add("input_nudge_forward", "Nudge FORWARD", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnNudgeGesture", 0.0, 1.0) end)
     return ok, ok and ("NudgeGesture(0, 1)") or tostring(err)
 end)
 add("input_powerup_press", "Powerup PRESS", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnUsePowerupPressed") end)
     return ok, ok and ("UsePowerupPressed") or tostring(err)
 end)
 add("input_extras_press", "Visual Extras PRESS", "Input", function()
-    local ih = FindFirstOf("PFXPlayTableInputHandler")
-    if not is_live(ih) then return false, "no InputHandler" end
+    local ih = get_input_handler()
+    if not ih then return false, "no InputHandler (play a table)" end
     local ok, err = pcall(function() ih:Call("OnVisualExtrasPressed") end)
     return ok, ok and ("VisualExtrasPressed") or tostring(err)
 end)
 
 -- ── VR Pawn Control ─────────────────────────────────────────────────────────
-add("pawn_blink", "Blink (fade out/in)", "VR_Pawn", function()
+local function get_vr_pawn()
     local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("Blink", nil, 0.5, 0.1) end)
-    return ok, ok and ("Blink(0.5s, 0.1s hold)") or tostring(err)
+    if is_live(pawn) then return pawn end
+    pawn = FindFirstOf("PFXVRPawn")
+    return is_live(pawn) and pawn or nil
+end
+
+add("pawn_blink", "Blink (fade out/in)", "VR_Pawn", function()
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    local ok, err = pcall(function() pawn:Call("Blink", "", 0.5, 0.1) end)
+    return ok, ok and ("Blink(0.5s, 0.1s)") or tostring(err)
 end)
 add("pawn_disable_actions", "Disable Player Actions", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
     local ok, err = pcall(function() pawn:Call("DisableActions") end)
     return ok, ok and ("DisableActions") or tostring(err)
 end)
 add("pawn_enable_actions", "Enable Player Actions", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
     local ok, err = pcall(function() pawn:Call("EnableActions") end)
     return ok, ok and ("EnableActions") or tostring(err)
 end)
 add("pawn_hide_hints", "Hide Control Hints", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetControlHintVisibility", false) end)
-    return ok, ok and ("Hints HIDDEN") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetControlHintVisibility", false) end)
+    pcall(function()
+        local hw = pawn:Get("HintWidget")
+        if is_live(hw) then hw:Call("SetVisibility", false, true) end
+    end)
+    return true, "Hints HIDDEN"
 end)
 add("pawn_show_hints", "Show Control Hints", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetControlHintVisibility", true) end)
-    return ok, ok and ("Hints VISIBLE") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetControlHintVisibility", true) end)
+    pcall(function()
+        local hw = pawn:Get("HintWidget")
+        if is_live(hw) then hw:Call("SetVisibility", true, true) end
+    end)
+    return true, "Hints VISIBLE"
 end)
 add("pawn_fade_enable", "Enable Fade", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetFadeEnabled", true) end)
-    return ok, ok and ("Fade ENABLED") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetFadeEnabled", true) end)
+    pcall(function()
+        local te = pawn:Get("TransitionEffect")
+        if is_live(te) then te:Call("SetVisibility", true, true) end
+    end)
+    return true, "Fade ENABLED"
 end)
 add("pawn_fade_disable", "Disable Fade", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetFadeEnabled", false) end)
-    return ok, ok and ("Fade DISABLED") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetFadeEnabled", false) end)
+    pcall(function()
+        local te = pawn:Get("TransitionEffect")
+        if is_live(te) then te:Call("SetVisibility", false, true) end
+    end)
+    return true, "Fade DISABLED"
 end)
 add("pawn_loading_on", "Loading Widget ON", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetLoadingWidgetActive", true) end)
-    return ok, ok and ("LoadingWidget ON") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetLoadingWidgetActive", true) end)
+    pcall(function()
+        local oe = pawn:Get("OverlayEffectWidget")
+        if is_live(oe) then oe:Call("SetVisibility", true, true) end
+    end)
+    return true, "LoadingWidget ON"
 end)
 add("pawn_loading_off", "Loading Widget OFF", "VR_Pawn", function()
-    local pawn = FindFirstOf("BP_VR_Pawn_C")
-    if not is_live(pawn) then pawn = FindFirstOf("PFXVRPawn") end
-    if not is_live(pawn) then return false, "no VR Pawn" end
-    local ok, err = pcall(function() pawn:Call("SetLoadingWidgetActive", false) end)
-    return ok, ok and ("LoadingWidget OFF") or tostring(err)
+    local pawn = get_vr_pawn()
+    if not pawn then return false, "no VR Pawn" end
+    pcall(function() pawn:Call("SetLoadingWidgetActive", false) end)
+    pcall(function()
+        local oe = pawn:Get("OverlayEffectWidget")
+        if is_live(oe) then oe:Call("SetVisibility", false, true) end
+    end)
+    return true, "LoadingWidget OFF"
 end)
 
 -- ── Table Info Queries ──────────────────────────────────────────────────────

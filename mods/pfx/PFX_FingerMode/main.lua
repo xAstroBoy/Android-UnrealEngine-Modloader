@@ -61,9 +61,13 @@ local invM = {
 local CLAMP = { x = {-0.28, 0.28}, y = {-0.06, 0.15}, z = {-0.72, 0.68} }
 
 -- ── Tuning ──────────────────────────────────────────────────────────────────
-local STEER_GAIN = 22.0   -- original physics steering response
-local STEER_VMAX = 4.0    -- original cap; preserves contact with table geometry
-local HAND_LEAD = 0.65    -- feed forward smooth controller motion without moving the ball through walls
+local STEER_GAIN = 22.0   -- physics steering response while held
+local STEER_VMAX = 8.0    -- cap while held (allows fast swings without lagging behind hand)
+local HAND_LEAD  = 0.75   -- feed forward smooth controller motion using real dt
+local THROW_WINDOW = 0.09 -- seconds of recent hand velocity sampled for release throw
+local THROW_MULT   = 1.25 -- subtle boost to feel crisp and natural on release
+local THROW_MIN    = 0.35 -- m/s: below this = gentle drop (no throw impulse)
+local THROW_VMAX   = 12.0 -- m/s: max release throw speed
 -- The controller origin is already the game's R_Hand_GrabLocation. The old
 -- extra forward offset put the ball visibly above the fingertips. Compensate
 -- the measured skin/physics offset in the hand's own frame, so the correction
@@ -71,6 +75,8 @@ local HAND_LEAD = 0.65    -- feed forward smooth controller motion without movin
 local GRIP_FORWARD = 0.0
 local GRIP_UP = -0.025
 local prev_targets = {}
+local vel_hist     = {}   -- rolling 90ms hand struct-velocity samples for clean throwing
+local last_hand_s  = nil  -- { tx, ty, tz, t } for real-dt hand velocity
 local SPREAD     = 0.03   -- m: fan multiball out so they don't stack on one point
 -- IN-PLAY detection: holder+0x90==1 is too loose (staged/locked balls read 1 too, all
 -- flags identical). The ONLY reliable signal is motion: an in-play ball MOVES; staged/
@@ -129,11 +135,29 @@ local cal_cab     = nil     -- cabinet the correction was calibrated for
 local cal_cool    = 0       -- frames before we may retry a failed calibration
 local prev_hand   = nil     -- last good hand world pos (reject tracking-glitch jumps)
 local HAND_JUMP   = 40.0    -- cm/frame: >this = a tracking glitch (hand can't teleport)
+local push_disabled = false -- true while PushCollision_R/L are disabled during active grip
 
 local function clamp(v,lo,hi) if v<lo then return lo elseif v>hi then return hi else return v end end
 local function heap(p) return p and p > FM_HEAP_LO and p < 0x8000000000 end
 local function finite(v) return v == v and v < 1e6 and v > -1e6 end
 local function live(o) if not o then return false end local ok,v=pcall(function() return o:IsValid() end) return ok and v end
+
+local function set_push_collision(enable_col)
+  local want_disabled = not enable_col
+  if push_disabled == want_disabled then return end
+  local pawn = FindFirstOf("BP_VR_Pawn_C") or FindFirstOf("BP_Pawn_Base_C")
+  if not live(pawn) then return end
+  local mode = enable_col and 3 or 0
+  pcall(function()
+    local pr = pawn:Get("PushCollision_R")
+    if live(pr) then pr:Call("SetCollisionEnabled", mode) end
+  end)
+  pcall(function()
+    local pl = pawn:Get("PushCollision_L")
+    if live(pl) then pl:Call("SetCollisionEnabled", mode) end
+  end)
+  push_disabled = want_disabled
+end
 
 -- ── S capture (hook GetBall; x0 = S) + M capture (hook ball-sim; x0 = manager) ──
 -- M = the ball manager (verified live: *(M+8)==S). Its per-frame bitmask M+0x248
@@ -556,19 +580,19 @@ local function hand_to_struct(cab, h)
 end
 
 -- Full 3D chase: every in-play ball chases the hand in X/Y/Z (comes up to your hand).
-local function steer_ball(bs, tx, ty, tz)
+local function steer_ball(bs, tx, ty, tz, dt)
   local cx, cy, cz = ball_pos(bs)
   if not (finite(cx) and finite(cy) and finite(cz)) then return end
   -- Drive the native ball through its velocity so the game's own collision
-  -- solver resolves rails, bumpers, ramps and flippers. Writing position made
-  -- the ball pass through obstacles; zeroing velocity made it feel dead.
+  -- solver resolves rails, bumpers, ramps and flippers.
   local vx, vy, vz = (tx-cx)*STEER_GAIN, (ty-cy)*STEER_GAIN, (tz-cz)*STEER_GAIN
   local previous = prev_targets[bs]
   if previous then
     local dx, dy, dz = tx-previous[1], ty-previous[2], tz-previous[3]
-    -- A sudden tracking correction must never become a launch impulse.
-    if dx*dx + dy*dy + dz*dz < 0.05*0.05 then
-      local lead = HAND_LEAD / 0.011
+    -- Reject only true tracking teleports (>25cm/frame), not fast throwing swings.
+    if dx*dx + dy*dy + dz*dz < 0.25*0.25 then
+      local inv_dt = 1.0 / clamp(dt or 0.011, 0.005, 0.05)
+      local lead = HAND_LEAD * inv_dt
       vx, vy, vz = vx + dx*lead, vy + dy*lead, vz + dz*lead
     end
   end
@@ -579,6 +603,43 @@ local function steer_ball(bs, tx, ty, tz)
     vx, vy, vz = vx*k, vy*k, vz*k
   end
   MemWriteFloat(bs+0x38, vx); MemWriteFloat(bs+0x3C, vy); MemWriteFloat(bs+0x40, vz)
+end
+
+-- On grip release, apply the peak/blended hand velocity from the last 90ms so
+-- grip-release deceleration never kills or curves the throw.
+local function apply_release_throw(now)
+  if #vel_hist == 0 then return end
+  local best_i, best_spd = nil, 0
+  for i = #vel_hist, 1, -1 do
+    local s = vel_hist[i]
+    if now - s.t <= THROW_WINDOW and s.spd > best_spd then
+      best_spd = s.spd
+      best_i = i
+    end
+  end
+  if not best_i or best_spd < THROW_MIN then return end
+  -- Blend peak sample with its immediate neighbors for a clean, jitter-free throw vector
+  local wsum, vx, vy, vz = 0, 0, 0, 0
+  for j = math.max(1, best_i - 1), math.min(#vel_hist, best_i + 1) do
+    local s = vel_hist[j]
+    if now - s.t <= THROW_WINDOW then
+      local w = (j == best_i) and 2.0 or 1.0
+      vx, vy, vz = vx + s.vx * w, vy + s.vy * w, vz + s.vz * w
+      wsum = wsum + w
+    end
+  end
+  if wsum <= 0 then return end
+  vx, vy, vz = (vx / wsum) * THROW_MULT, (vy / wsum) * THROW_MULT, (vz / wsum) * THROW_MULT
+  local spd = math.sqrt(vx*vx + vy*vy + vz*vz)
+  if spd > THROW_VMAX then
+    local k = THROW_VMAX / spd
+    vx, vy, vz = vx*k, vy*k, vz*k
+  end
+  for bs, _ in pairs(grabbed) do
+    if heap(bs) then
+      MemWriteFloat(bs+0x38, vx); MemWriteFloat(bs+0x3C, vy); MemWriteFloat(bs+0x40, vz)
+    end
+  end
 end
 
 -- ── Per-table AUTO-CALIBRATION ────────────────────────────────────────────────
@@ -593,6 +654,15 @@ local function calibrate(cab, s)
   local preds = {}
   for _, b in ipairs(FindAllOf("ball_C") or {}) do
     if live(b) then
+      -- Expand render bounds so pulling a ball far from the cabinet never triggers UE culling
+      pcall(function()
+        local root = b:Call("K2_GetRootComponent")
+        if live(root) then
+          root:Set("BoundsScale", 100.0)
+          local c0 = root:Call("GetChildComponent", 0)
+          if live(c0) then c0:Set("BoundsScale", 100.0) end
+        end
+      end)
       local wp; pcall(function() wp = b:Call("K2_GetActorLocation") end)
       if wp then
         local px, py, pz = hand_to_struct(cab, wp)
@@ -634,7 +704,7 @@ local function start_loop()
   local loop_handle, loop_interval = nil, 33
   loop_handle = LoopAsync(33, function()   -- 30 Hz idle, 90 Hz while steering
     if _G._FM_GEN ~= MY_GEN then return true end   -- superseded by a newer reload -> die
-    if not enabled then loop_active = false; grabbing = false; grab_h0 = nil; return true end
+    if not enabled then loop_active = false; grabbing = false; grab_h0 = nil; set_push_collision(true); return true end
 
     local wanted_interval = grabbing and 11 or 33
     if wanted_interval ~= loop_interval and SetDelayedActionInterval then
@@ -643,12 +713,20 @@ local function start_loop()
       end
     end
 
-    local s = get_S(); if s == 0 then grabbing = false; grab_h0 = nil; return false end
+    local s = get_S(); if s == 0 then grabbing = false; grab_h0 = nil; set_push_collision(true); return false end
 
     -- activation gate: hold grip (or bridge force). Whichever hand grips steers.
     local side = grip_state()
     if not side and force then side = force_side end
-    if not side then grabbing = false; grab_lock = nil; grab_S0 = nil; grab_L0 = nil; grabbed = {}; prev_targets = {}; prev_hand = nil; return false end
+    if not side then
+      if grabbing then
+        apply_release_throw(os.clock())
+      end
+      grabbing = false; grab_lock = nil; grab_S0 = nil; grab_L0 = nil
+      grabbed = {}; prev_targets = {}; prev_hand = nil; vel_hist = {}; last_hand_s = nil
+      set_push_collision(true)
+      return false
+    end
     hand_side = (side == "left") and "MC_Left" or "MC_Right"
 
     local cab = get_cabinet(); if not cab then grabbing = false; grab_lock = nil; return false end
@@ -713,7 +791,27 @@ local function start_loop()
     if flen > 0.1 then fx, fy, fz = fx/flen, fy/flen, fz/flen
     else fx, fy, fz = 0, 0, 0 end
 
+    -- Record real-dt hand velocity in struct space for accurate release throws
+    local now_t = os.clock()
+    local frame_dt = 0.011
+    if last_hand_s then
+      local dt = now_t - last_hand_s[4]
+      if dt >= 0.004 and dt <= 0.08 then
+        frame_dt = dt
+        local hvx = (tx - last_hand_s[1]) / dt
+        local hvy = (ty - last_hand_s[2]) / dt
+        local hvz = (tz - last_hand_s[3]) / dt
+        local hspd = math.sqrt(hvx*hvx + hvy*hvy + hvz*hvz)
+        if finite(hspd) and hspd < 22.0 then
+          vel_hist[#vel_hist + 1] = { t = now_t, vx = hvx, vy = hvy, vz = hvz, spd = hspd }
+          while #vel_hist > 10 do table.remove(vel_hist, 1) end
+        end
+      end
+    end
+    last_hand_s = { tx, ty, tz, now_t }
+
     grabbing = true
+    set_push_collision(false)
     -- Three-signal grab, robust against table-locked balls:
     --  1. GATE  ball_active(h) — the game's own in-play test. A locked/held/staged ball
     --           (holder+0x4A!=0, or in a lock/stash) fails this; we release it (clear the
@@ -733,9 +831,10 @@ local function start_loop()
         grabbed[bs] = true
         local a = n == 0 and 0 or (n % 3 - 1) * SPREAD
         local b = n == 0 and 0 or (math.floor(n / 3) - 1) * SPREAD
+        -- Free 3D follow with NO playfield bounds (ball follows hand anywhere).
         steer_ball(bs, tx + GRIP_FORWARD*fx + (GRIP_UP+b)*ux + a*rx,
                        ty + GRIP_FORWARD*fy + (GRIP_UP+b)*uy + a*ry,
-                       tz + GRIP_FORWARD*fz + (GRIP_UP+b)*uz + a*rz)
+                       tz + GRIP_FORWARD*fz + (GRIP_UP+b)*uz + a*rz, frame_dt)
         n = n + 1
       end
     end)
@@ -807,6 +906,7 @@ local function disarm()
   grab_L0 = nil
   grabbed = {}
   prev_targets = {}
+  set_push_collision(true)
 end
 
 -- ── Bridge commands ─────────────────────────────────────────────────────────
@@ -919,10 +1019,21 @@ pcall(function() RegisterCommand("finger_tune", function(gain, vmax)
   return string.format("gain=%.1f vmax=%.1f", STEER_GAIN, STEER_VMAX)
 end) end)
 
--- ── Hooks: reset caches on table restart ─────────────────────────────────────
+-- ── Hooks: reset caches on table restart + block native VR grab/push while
+--    Finger Mode is armed on a live table (prevents gripping near head/body
+--    from grabbing the shoulder CoinSpawner / triggering PushCollision). ───────
 local function setup_hooks()
   pcall(function() RegisterHook("GFO_PlayTable_C:OnTableRestart__DelegateSignature",
-    function() grabbing = false; cab_cache = nil; EPI.addr = 0 end) end)
+    function() grabbing = false; cab_cache = nil; EPI.addr = 0; set_push_collision(true) end) end)
+  for _, fn_name in ipairs({ "GrabPhysHands", "OnGrabStartedEvent_Event" }) do
+    pcall(function()
+      RegisterPreHook("BP_VR_Pawn_C:" .. fn_name, function()
+        if enabled and get_S() ~= 0 then
+          return "BLOCK"
+        end
+      end)
+    end)
+  end
   Log(TAG .. ": hooks installed")
 end
 

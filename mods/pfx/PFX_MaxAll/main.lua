@@ -1896,6 +1896,58 @@ local function run_championship_batch()
 end
 
 -- ============================================================================
+-- PHASE 6c: TABLE AWARDS
+--   Each table has 3 awards. PFXTableProgressUtils:GetTableAwardProgressData
+--   reports them; PFXCheatManager:PFXDebug_TableAwardUnlockAll (native exec)
+--   unlocks all of them. The controller's CheatManager is created by
+--   PFX_NativeCheats; until it exists this returns false and is retried.
+-- ============================================================================
+local award_attempts = 0
+local function count_table_awards()
+    local utils = GetCDO("PFXTableProgressUtils")
+    if not utils then return nil end
+    local total, unlocked = 0, 0
+    for _, ti in ipairs(FindAllOf("PFXVRTableInfo") or {}) do
+        if is_live(ti) then
+            local ok, list = pcall(function() return utils:Call("GetTableAwardProgressData", ti) end)
+            if ok and type(list) == "table" then
+                for _, a in pairs(list) do
+                    total = total + 1
+                    if a.AwardUnlocked then unlocked = unlocked + 1 end
+                end
+            end
+        end
+    end
+    return total, unlocked
+end
+
+function unlock_table_awards()
+    local total, unlocked = count_table_awards()
+    if not total or total == 0 then return false end
+    if unlocked >= total then
+        Log(TAG .. ": Table awards: " .. unlocked .. "/" .. total .. " already unlocked")
+        return true
+    end
+    award_attempts = award_attempts + 1
+    if award_attempts > 30 then
+        add_error("Table awards: no CheatManager after 30 polls")
+        return true
+    end
+    local cm = nil
+    pcall(function()
+        local pc = FindFirstOf("BP_PlayerController_C")
+        if is_live(pc) then cm = pc:Get("CheatManager") end
+    end)
+    if not is_live(cm) then return false end
+    local ok = pcall(function() cm:Call("PFXDebug_TableAwardUnlockAll") end)
+    local _, after = count_table_awards()
+    Log(TAG .. ": Table awards: " .. tostring(unlocked) .. " -> " .. tostring(after) .. "/" .. total
+        .. (ok and "" or " (call failed)"))
+    if ok and after and after > unlocked then save_dirty = true end
+    return ok and after == total
+end
+
+-- ============================================================================
 -- PHASE 7: SAVE PROFILE
 -- ============================================================================
 save_profile = function()
@@ -2216,6 +2268,12 @@ main_poll_handle = LoopAsync(5000, function()
         Log(TAG .. ": Phase D: running championship batch (direct TMap write + rehash)")
         pcall(run_championship_batch)
         pcall(save_profile)
+    end
+
+    -- Phase E: table awards (3 per table) through the game's own exec cheat.
+    if not state.awards_done then
+        local ok, done = pcall(unlock_table_awards)
+        if ok and done then state.awards_done = true; pcall(save_profile) end
     end
 
     -- The entry unlock and brand-new passes run in delayed slices. Do not
